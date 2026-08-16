@@ -12,12 +12,13 @@ import (
 // TestApplyBaseColorClearsRemnantAfterDiskHit reproduces the "texture
 // remnant after switching back to solid" bug.
 //
-// The StageLoad disk blob can capture a ColorModel whose FaceBaseColor was
-// baked by a MaterialX override (applyBaseColor mutates it in place right
-// after the async cache.set encodes it — a race against the immutable-after-
-// set contract). The appliedBaseColor* tracking fields that say "this is
-// baked, not pristine" are unexported, so gob drops them: the decoded
-// loadOutput carries baked colors but pristine-looking markers.
+// A StageLoad disk blob can carry a ColorModel whose FaceBaseColor was baked
+// by a MaterialX override. applyBaseColor now bakes copy-on-write, so blobs
+// this build writes are pristine — but blobs written by older builds (which
+// mutated the object in place while cache.set was encoding it) are still out
+// there in users' caches. The appliedBaseColor* fields that would say "this is
+// baked, not pristine" are unexported, so gob drops them either way: such a
+// decoded loadOutput carries baked colors behind pristine-looking markers.
 //
 // On the next run with no base-color override (the user switched back to
 // "solid"), applyBaseColor must NOT trust those markers — it has to restore
@@ -74,7 +75,8 @@ func TestApplyBaseColorClearsRemnantAfterDiskHit(t *testing.T) {
 		t.Fatal("parse() called even though the parse blob is on disk")
 		return nil, nil
 	}
-	if err := applyBaseColor(context.Background(), c, lo, opts, progress.NullTracker{}, parseNotNeeded); err != nil {
+	lo, err = applyBaseColor(context.Background(), c, lo, opts, progress.NullTracker{}, parseNotNeeded)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -154,7 +156,8 @@ func TestApplyBaseColorReparsesWhenParseBlobEvicted(t *testing.T) {
 		c.set(StageParse, opts, pristine) // mirror resolve()'s re-store
 		return pristine, nil
 	}
-	if err := applyBaseColor(context.Background(), c, lo, opts, progress.NullTracker{}, parse); err != nil {
+	lo, err = applyBaseColor(context.Background(), c, lo, opts, progress.NullTracker{}, parse)
+	if err != nil {
 		t.Fatalf("applyBaseColor returned error after parse eviction: %v", err)
 	}
 	if !reparsed {

@@ -67,7 +67,22 @@ type Options struct {
 	InventoryColors [][3]uint8 `json:"InventoryColors,omitempty"`
 	InventoryLabels []string   `json:"InventoryLabels,omitempty"` // parallel to InventoryColors
 	InventoryTDs    []float32  `json:"InventoryTDs,omitempty"`    // parallel to InventoryColors; transmission distance (mm), 0 = default opaque
-	LockedTDs       []float32  `json:"LockedTDs,omitempty"`       // parallel to LockedColors; transmission distance (mm), 0 = default opaque
+	// InventoryUnavailable marks a named inventory collection that could not
+	// be resolved on this machine (settings.ToOptions leaves the Inventory*
+	// slices empty in that case). It separates "the user asked for an
+	// inventory we can't find" from "no inventory was requested at all": the
+	// former proceeds on the locked palette colors only, the latter keeps the
+	// built-in default color set. Without the distinction, a settings file
+	// naming a collection this machine doesn't have would silently fill the
+	// free palette slots with built-in filaments the user doesn't own, and
+	// the exported 3MF would print with the wrong assignments.
+	InventoryUnavailable bool `json:"InventoryUnavailable,omitempty"`
+	// InventoryCollection is the requested collection name. Informational
+	// only — it names the collection in the InventoryUnavailable warning and
+	// error; it never selects anything, so it is deliberately not hashed
+	// into the palette stage key.
+	InventoryCollection string    `json:"InventoryCollection,omitempty"`
+	LockedTDs           []float32 `json:"LockedTDs,omitempty"` // parallel to LockedColors; transmission distance (mm), 0 = default opaque
 	// InfillFilamentHex optionally forces which resolved palette entry becomes
 	// the infill filament (palette index 0). "#RRGGBB" (case-insensitive); ""
 	// = auto-designate (see designateInfill). When it names no palette entry
@@ -537,6 +552,13 @@ func RunCached(ctx context.Context, cache *StageCache, opts Options, cb *Callbac
 	// don't implement it (CLI, tests) are forwarded unchanged.
 	mon := progress.NewMonitor(tracker)
 	defer mon.Stop()
+
+	// Option-level warnings. Emitted here, once per run and before any stage
+	// resolves, because the stages that act on these conditions are cached:
+	// warning from inside a stage body would go silent on a cache hit, and
+	// the GUI would show a healthy-looking run.
+	warnUnavailableInventory(mon, opts)
+	warnOffGridLayerHeight(mon, opts)
 
 	r := &pipelineRun{
 		ctx:             ctx,
@@ -1203,6 +1225,29 @@ func resolveProcessProfile(opts Options) (printerID string, n *export3mf.Nozzle,
 	return printerID, n, proc, true
 }
 
+// warnOffGridLayerHeight surfaces the off-grid layer-height substitution.
+// A layer height no process profile offers doesn't stop the run: the voxel
+// and slab grids are built at the REQUESTED height, while export3mf merges
+// the closest process profile into the exported project_settings.config. The
+// slicer therefore prints at one height and every color band was placed for
+// another. The substitution is deliberate — this only makes it visible
+// outside the log, where a GUI user can see it.
+//
+// proc != nil with ok == false is exactly the off-grid case: the other
+// ok == false returns (unknown printer, unknown nozzle, empty process list)
+// leave proc nil and have no closest height to report.
+func warnOffGridLayerHeight(tracker progress.Tracker, opts Options) {
+	printerID, _, proc, ok := resolveProcessProfile(opts)
+	if ok || proc == nil {
+		return
+	}
+	tracker.Warn(progress.WarnKindGeneric, fmt.Sprintf(
+		"layer height %.3f mm has no process profile for %s with a %.2f mm nozzle: the exported "+
+			"profile slices at %.3f mm while the geometry is built at %.3f mm, so color bands will "+
+			"straddle printed layers — pick a supported layer height or accept the mismatch",
+		opts.LayerHeight, printerID, opts.NozzleDiameter, proc.LayerHeight, opts.LayerHeight))
+}
+
 // voxelCellSizes resolves the voxel grid dimensions for a pipeline
 // run. Reads them from the matched OrcaSlicer process profile
 // (printer × nozzle × layer-height) so the voxel grid lines up with
@@ -1310,11 +1355,11 @@ func applyBaseColorOverride(model *loader.LoadedModel, hexColor string) {
 	}
 }
 
-// applyBaseColor resets lo.ColorModel.FaceBaseColor from the pristine parse
-// output and reapplies the active base-color override (recoloring
-// FaceBaseColor and rebuilding lo.BaseColorAtlas), so the input-mesh re-emit
-// in Run reflects the new colors. Idempotent — a no-op when the applied state
-// already matches opts.
+// applyBaseColor returns a loadOutput whose ColorModel.FaceBaseColor carries
+// the base-color override active in opts: reset from the pristine parse output,
+// then re-baked (also rebuilding BaseColorAtlas), so the input-mesh re-emit in
+// Run reflects the new colors. Idempotent — when the applied state already
+// matches opts it returns lo unchanged.
 //
 // Two override sources are supported, mutually exclusive at apply time:
 //   - opts.BaseColorMaterialX (with TileMM): per-face centroid sample of the
@@ -1324,12 +1369,20 @@ func applyBaseColorOverride(model *loader.LoadedModel, hexColor string) {
 //     when both are set.
 //   - opts.BaseColor: legacy uniform hex override.
 //
-// This intentionally violates the cache's "outputs are immutable after set"
-// contract for loadOutput: ColorModel.FaceBaseColor is mutated in place every
-// run. Safe today because (a) the pipeline runs single-threaded under
-// app.pipelineWorker, so no other reader is active when this runs; (b) the
-// base-color settings are excluded from loadSettings, so multiple cached
-// loadOutput entries don't exist for the same load key with different colors.
+// Copy-on-write, NOT in-place. lo is whatever the Load stage handed the
+// driver, and on a cache miss that same pointer is already queued with
+// cache.set — its encoder goroutine walks ColorModel.FaceBaseColor on a
+// background goroutine. Recoloring those elements in place was both a data
+// race and a source of nondeterministic blobs (part pre-bake, part post-bake
+// colors, depending on how far the encoder had got). So the bake goes into a
+// fresh loadOutput + ColorModel header + FaceBaseColor slice, leaving the
+// encoder's view frozen at the pre-override state; the driver (runAfter)
+// re-memoizes the replacement, so later same-run resolves see the baked one.
+// Geometry slices are shared, and the Model/ColorModel aliasing (see
+// loadoutput_persist.go) is preserved.
+//
+// The blob therefore always holds the PRE-override colors, which is exactly
+// what its readers assume: they re-apply the override themselves.
 //
 // Restoring pristine FaceBaseColor: we fetch the parse output whenever
 // FaceBaseColor might not be pristine — either an override was previously
@@ -1340,7 +1393,7 @@ func applyBaseColorOverride(model *loader.LoadedModel, hexColor string) {
 // load blob (cost/size-scored eviction targets big, cheap-to-recompute blobs,
 // and parse is exactly that), so when getParse misses we recompute it on
 // demand via parse() rather than assuming it must still be on disk.
-func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts Options, tracker progress.Tracker, parse func() (*loader.LoadedModel, error)) error {
+func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts Options, tracker progress.Tracker, parse func() (*loader.LoadedModel, error)) (*loadOutput, error) {
 	// markersValid is false for any disk-decoded loadOutput (the markers
 	// are unexported, so gob can't persist them — they always decode to the
 	// zero/pristine value even when FaceBaseColor was baked by an override
@@ -1359,8 +1412,12 @@ func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts
 	// we'd silently keep serving a nil atlas.
 	bakeMissing := opts.BaseColorMaterialX != "" && lo.BaseColorAtlas == nil
 	if tupleMatches && !bakeMissing {
-		return nil
+		return lo, nil
 	}
+	// Copy-on-write from here down: `out` is the replacement the driver
+	// adopts, and lo (possibly mid-encode on the cache.set goroutine) is
+	// only read.
+	out := cloneForBaseColorBake(lo)
 	pristine := lo.markersValid && lo.appliedBaseColor == "" && lo.appliedBaseColorMaterialX == ""
 	if !pristine {
 		raw := cache.getParse(opts)
@@ -1369,12 +1426,12 @@ func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts
 			// Parse to recompute (and re-store) it rather than panic.
 			var err error
 			if raw, err = parse(); err != nil {
-				return fmt.Errorf("restoring pristine base color: %w", err)
+				return nil, fmt.Errorf("restoring pristine base color: %w", err)
 			}
 		}
-		copy(lo.ColorModel.FaceBaseColor, raw.FaceBaseColor)
+		copy(out.ColorModel.FaceBaseColor, raw.FaceBaseColor)
 	}
-	lo.BaseColorAtlas = nil
+	out.BaseColorAtlas = nil
 	switch {
 	case opts.BaseColorMaterialX != "":
 		// Build the override once and reuse it across both models.
@@ -1389,7 +1446,7 @@ func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts
 			tracker,
 		)
 		if err == nil && override != nil {
-			bakeMaterialXBaseColor(lo.ColorModel, override)
+			bakeMaterialXBaseColor(out.ColorModel, override)
 			// Per-triangle atlas bake for the input preview. Each
 			// face's patch dims (W × H) come from a 2D tier
 			// classification (longest-edge bbox extent × third-
@@ -1398,12 +1455,12 @@ func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts
 			// an accurate progress total — the work is negligible
 			// (< 50 ms even for 226k faces) compared to the bake.
 			totalSamples := 0
-			for fi := range lo.ColorModel.Faces {
-				lay := computeFaceLayout(lo.ColorModel, fi)
+			for fi := range out.ColorModel.Faces {
+				lay := computeFaceLayout(out.ColorModel, fi)
 				totalSamples += baseColorAtlasTierSizes[lay.WT] * baseColorAtlasTierSizes[lay.HT]
 			}
 			stage := progress.BeginStage(tracker, "Baking MaterialX preview", true, totalSamples)
-			atlas, atlasErr := bakeMaterialXAtlas(ctx, lo.ColorModel, override, stage.Progress)
+			atlas, atlasErr := bakeMaterialXAtlas(ctx, out.ColorModel, override, stage.Progress)
 			stage.Done()
 			switch {
 			case atlasErr != nil && ctx.Err() != nil:
@@ -1412,21 +1469,43 @@ func applyBaseColor(ctx context.Context, cache *StageCache, lo *loadOutput, opts
 			case atlasErr != nil:
 				tracker.Warn(progress.WarnKindMaterialXBaseColor, fmt.Sprintf("MaterialX preview atlas: %v", atlasErr))
 			default:
-				lo.BaseColorAtlas = atlas
+				out.BaseColorAtlas = atlas
 			}
 		}
 		_ = err // baseColorOverride already routed the warning through tracker.
 	case opts.BaseColor != "":
-		applyBaseColorOverride(lo.ColorModel, opts.BaseColor)
+		applyBaseColorOverride(out.ColorModel, opts.BaseColor)
 	}
-	lo.appliedBaseColor = opts.BaseColor
-	lo.appliedBaseColorMaterialX = opts.BaseColorMaterialX
-	lo.appliedBaseColorMaterialXTileMM = opts.BaseColorMaterialXTileMM
-	lo.appliedBaseColorMaterialXTriplanarSharpness = opts.BaseColorMaterialXTriplanarSharpness
+	out.appliedBaseColor = opts.BaseColor
+	out.appliedBaseColorMaterialX = opts.BaseColorMaterialX
+	out.appliedBaseColorMaterialXTileMM = opts.BaseColorMaterialXTileMM
+	out.appliedBaseColorMaterialXTriplanarSharpness = opts.BaseColorMaterialXTriplanarSharpness
 	// FaceBaseColor and the markers above now agree (this in-memory object
-	// won't be re-encoded), so later same-run calls can trust the fast path.
-	lo.markersValid = true
-	return nil
+	// is never handed to the encoder), so later same-run calls can trust the
+	// fast path.
+	out.markersValid = true
+	return out, nil
+}
+
+// cloneForBaseColorBake returns a copy of lo that applyBaseColor can
+// recolor without disturbing lo: a fresh loadOutput header, a fresh
+// ColorModel header, and a fresh FaceBaseColor array. Everything else
+// (geometry, UVs, textures, masks) is shared — the bake only ever
+// rewrites per-face base colors.
+//
+// The Model/ColorModel aliasing that loadOutput's gob codec preserves is
+// carried over: when the two aliased on entry, they alias the clone's
+// ColorModel on exit. When alpha-wrap/FWN made them distinct, Model is
+// pure geometry and is shared as-is.
+func cloneForBaseColorBake(lo *loadOutput) *loadOutput {
+	out := *lo
+	cm := *lo.ColorModel
+	cm.FaceBaseColor = append([][4]uint8(nil), lo.ColorModel.FaceBaseColor...)
+	out.ColorModel = &cm
+	if lo.Model == lo.ColorModel {
+		out.Model = &cm
+	}
+	return &out
 }
 
 // bakeMaterialXBaseColor evaluates the procedural at every untextured
@@ -1454,6 +1533,20 @@ func bakeMaterialXBaseColor(model *loader.LoadedModel, override voxel.BaseColorO
 		})
 		model.FaceBaseColor[i] = [4]uint8{rgb[0], rgb[1], rgb[2], 255}
 	}
+}
+
+// warnUnavailableInventory surfaces an inventory collection that the settings
+// named but this machine doesn't have (see Options.InventoryUnavailable): the
+// palette stage then runs on the locked colors alone. The CLI prints the same
+// notice at settings-load time; this is what reaches the GUI. Silent when
+// another inventory source took over, since then nothing is degraded.
+func warnUnavailableInventory(tracker progress.Tracker, opts Options) {
+	if !opts.InventoryUnavailable || opts.InventoryFile != "" || len(opts.InventoryColors) > 0 {
+		return
+	}
+	tracker.Warn(progress.WarnKindGeneric, fmt.Sprintf(
+		"inventory collection %q not found; selecting from locked palette colors only",
+		opts.InventoryCollection))
 }
 
 func buildPaletteConfig(opts Options) (voxel.PaletteConfig, error) {
@@ -1492,13 +1585,14 @@ func buildPaletteConfig(opts Options) (voxel.PaletteConfig, error) {
 		Kappa:            float32(selKappa),
 	}
 
-	if opts.InventoryFile != "" {
+	switch {
+	case opts.InventoryFile != "":
 		inv, err := palette.ParseInventoryFile(opts.InventoryFile)
 		if err != nil {
 			return pcfg, err
 		}
 		pcfg.Inventory = inv
-	} else if len(opts.InventoryColors) > 0 {
+	case len(opts.InventoryColors) > 0:
 		for i, c := range opts.InventoryColors {
 			label := ""
 			if i < len(opts.InventoryLabels) {
@@ -1506,7 +1600,14 @@ func buildPaletteConfig(opts Options) (voxel.PaletteConfig, error) {
 			}
 			pcfg.Inventory = append(pcfg.Inventory, palette.InventoryEntry{Color: c, Label: label, TD: tdAt(opts.InventoryTDs, i)})
 		}
-	} else {
+	case opts.InventoryUnavailable:
+		// The user named an inventory collection this machine doesn't have.
+		// Leave the inventory empty: the built-in default set below would
+		// fill the free slots with filaments the user doesn't own, which is
+		// indistinguishable from a healthy run in the exported 3MF. The
+		// pipeline consumer (runPalette) drops the unfillable slots and warns.
+		pcfg.Inventory = nil
+	default:
 		// Default: select from built-in color set.
 		defaultColors := []string{"cyan", "magenta", "yellow", "black", "white", "red", "green", "blue"}
 		for _, name := range defaultColors {

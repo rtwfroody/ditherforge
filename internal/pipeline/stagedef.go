@@ -47,8 +47,16 @@ type StageDef struct {
 	// After, when non-nil, runs on EVERY resolve — fresh compute,
 	// disk hit, and memo hit alike. Used for cheap idempotent
 	// post-processing that tracks Options outside the cache key
-	// (Load's in-place base-color rebake).
-	After func(r *pipelineRun, out any) error
+	// (Load's base-color rebake).
+	//
+	// It returns the value the driver hands forward and re-memoizes,
+	// which MUST be either the input value untouched or a fresh
+	// copy-on-write replacement. Mutating the input in place is a race:
+	// on the miss path the driver has already handed that pointer to
+	// cache.set, whose encoder goroutine is walking it concurrently —
+	// and the resulting blob would be a nondeterministic mix of the
+	// pre- and post-hook state (see applyBaseColor).
+	After func(r *pipelineRun, out any) (any, error)
 }
 
 // stageDefs is the pipeline's stage table, indexed by StageID. Order
@@ -224,7 +232,7 @@ func init() {
 func (r *pipelineRun) resolve(id StageID) (any, error) {
 	def := &stageDefs[id]
 	if v, ok := r.memo[id]; ok {
-		return r.runAfter(def, v)
+		return r.runAfter(id, def, v)
 	}
 	if err := r.checkCancel(); err != nil {
 		return nil, err
@@ -263,16 +271,26 @@ func (r *pipelineRun) resolve(id StageID) (any, error) {
 		// loudly rather than hand a nil to downstream consumers.
 		return nil, fmt.Errorf("pipeline: stage %s succeeded with no result (cache file vanished?)", def.Name)
 	}
-	return r.runAfter(def, v)
+	return r.runAfter(id, def, v)
 }
 
-func (r *pipelineRun) runAfter(def *StageDef, v any) (any, error) {
-	if def.After != nil {
-		if err := def.After(r, v); err != nil {
-			return nil, err
-		}
+// runAfter applies the stage's After hook (if any) and adopts whatever
+// it returns as the run's value for the stage. A hook that replaces the
+// output copy-on-write must be re-memoized here, or the next resolve
+// would hand back the stale original and redo the copy every time.
+func (r *pipelineRun) runAfter(id StageID, def *StageDef, v any) (any, error) {
+	if def.After == nil {
+		return v, nil
 	}
-	return v, nil
+	out, err := def.After(r, v)
+	if err != nil {
+		return nil, err
+	}
+	// Unconditional (rather than only when out != v): re-memoizing the
+	// same pointer is a map store, and comparing two `any` values would
+	// panic if a future hook ever returned a non-comparable type.
+	r.memoize(id, out)
+	return out, nil
 }
 
 func (r *pipelineRun) memoize(id StageID, v any) {

@@ -818,8 +818,16 @@ func (r *pipelineRun) checkCancel() error {
 // files already store absolute mm and set LegacyAbsoluteUnits, which
 // short-circuits the conversion. Direct-stage unit tests bypass RunCached
 // entirely, so they continue to supply raw mm.
+//
+// The derived (non-fractional) fields resolve on BOTH paths: the legacy
+// short-circuit still runs resolveShellThickness, mirroring the ordering in
+// applyFractionalOptions. Otherwise a legacy run would hash
+// ShellThicknessMM = 0 into the palette key while every post-run cache reader
+// (which goes through applyFractionalOptions) resolves it to a real thickness
+// and computes a different key — "pipeline has not been run yet" on export.
 func (r *pipelineRun) resolveFractionalOptions() error {
 	if r.opts.LegacyAbsoluteUnits {
+		r.opts = resolveShellThickness(r.opts)
 		return nil
 	}
 	pre, err := r.Preload()
@@ -935,8 +943,16 @@ func (r *pipelineRun) runParse() (any, error) {
 // parse output if the disk sweep evicted its blob (a re-entrant resolve
 // of the upstream Parse stage, memoized so it's cheap on repeat calls —
 // runPreload's body already calls r.Parse the same way).
-func afterLoad(r *pipelineRun, out any) error {
-	return applyBaseColor(r.ctx, r.cache, out.(*loadOutput), r.opts, r.tracker, r.Parse)
+//
+// Returns the (possibly copy-on-write replaced) loadOutput for the driver
+// to re-memoize; see applyBaseColor for why the bake can't happen in
+// place on the object cache.set is encoding.
+func afterLoad(r *pipelineRun, out any) (any, error) {
+	lo, err := applyBaseColor(r.ctx, r.cache, out.(*loadOutput), r.opts, r.tracker, r.Parse)
+	if err != nil {
+		return nil, err
+	}
+	return lo, nil
 }
 
 // runPreload is StagePreload's body (see stageDefs): the cheap half of
@@ -2281,6 +2297,19 @@ func (r *pipelineRun) runPalette() (any, error) {
 	pcfg, perr := buildPaletteConfig(r.opts)
 	if perr != nil {
 		return nil, perr
+	}
+	// An unresolvable inventory collection leaves pcfg.Inventory empty on
+	// purpose (see buildPaletteConfig). Drop the slots we can't fill so
+	// ResolvePalette takes its "no remaining slots" path and returns the
+	// locked colors, instead of erroring on the empty inventory. RunCached
+	// has already warned the user — it does so outside this cached stage so
+	// the notice survives a palette cache hit.
+	if r.opts.InventoryUnavailable && len(pcfg.Inventory) == 0 {
+		if len(pcfg.Locked) == 0 {
+			return nil, fmt.Errorf("inventory collection %q not found and no palette colors are locked; "+
+				"pick an available collection or lock the colors to print with", r.opts.InventoryCollection)
+		}
+		pcfg.NumColors = len(pcfg.Locked)
 	}
 	if pcfg.NumColors > export3mf.MaxFilaments {
 		return nil, fmt.Errorf("palette has %d colors but max supported is %d", pcfg.NumColors, export3mf.MaxFilaments)

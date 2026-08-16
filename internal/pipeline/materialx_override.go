@@ -638,21 +638,22 @@ func NewMaterialXOverride(path string, tileMM, triplanarSharpness float64) (voxe
 // first call surfaces it to the user.
 func (c *StageCache) baseColorOverride(path string, tileMM, triplanarSharpness float64, tracker progress.Tracker) (voxel.BaseColorOverride, error) {
 	if path == "" {
-		c.mtlxWarnedPath = ""
+		c.clearMaterialXWarn()
 		return nil, nil
 	}
 	s, err := c.materialXSampler(path)
 	if err != nil {
 		err = fmt.Errorf("MaterialX %q: %w", path, err)
-		if c.mtlxWarnedPath != path {
+		// Claim the warning under the cache lock, then emit outside it:
+		// tracker.Warn hops to the GUI and must not run with memoMu held.
+		if c.claimMaterialXWarn(path) {
 			tracker.Warn(progress.WarnKindMaterialXBaseColor, fmt.Sprintf("ignoring MaterialX base color: %v", err))
-			c.mtlxWarnedPath = path
 		}
 		return nil, err
 	}
 	// Successful resolution clears the dedup so a future failure on
 	// this path warns again.
-	c.mtlxWarnedPath = ""
+	c.clearMaterialXWarn()
 	if s == nil {
 		return nil, nil
 	}

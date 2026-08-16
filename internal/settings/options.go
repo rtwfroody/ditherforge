@@ -112,8 +112,18 @@ func ToOptions(s Settings, mgr *collection.Manager) (pipeline.Options, error) {
 	// the old GUI buildOpts, which read the frontend's already-resolved
 	// color mirror and never failed here. mgr.Get("") reports not-found, so
 	// no inventory name also yields an empty list.
+	//
+	// InventoryUnavailable records WHY the list came out empty. Only a
+	// settings file that names a collection we couldn't resolve sets it; an
+	// empty name means the user asked for no inventory at all, and the
+	// pipeline's built-in default color set stays in play. The pipeline
+	// needs that distinction — an empty inventory alone would let it fill
+	// the free palette slots with built-in filaments the user doesn't own.
+	opts.InventoryCollection = s.InventoryCollection
+	resolved := false
 	if mgr != nil {
 		if col, ok := mgr.Get(s.InventoryCollection); ok {
+			resolved = true
 			for _, e := range col.Entries {
 				opts.InventoryColors = append(opts.InventoryColors, e.Color)
 				opts.InventoryLabels = append(opts.InventoryLabels, e.Label)
@@ -121,6 +131,7 @@ func ToOptions(s Settings, mgr *collection.Manager) (pipeline.Options, error) {
 			}
 		}
 	}
+	opts.InventoryUnavailable = s.InventoryCollection != "" && !resolved
 
 	// Warp pins: drop any with malformed hex (mirrors the frontend filter).
 	for _, p := range s.WarpPins {
@@ -178,8 +189,10 @@ func parseF32(s string, def float32) float32 {
 	return def
 }
 
-// tdOr returns td when positive, else the default opaque TD (mirrors the
-// frontend's `td || 1`).
+// tdOr passes a positive td through and normalizes everything else (unset,
+// zero, negative, NaN) to palette.DefaultTD — the opaque sentinel — so a
+// palette slot or collection entry without a stated TD is modeled with no
+// neighbor leak instead of as a translucent filament.
 func tdOr(td float32) float32 {
 	if td > 0 {
 		return td

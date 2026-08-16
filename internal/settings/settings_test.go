@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+
+	"github.com/rtwfroody/ditherforge/internal/palette"
 )
 
 // TestPathForSaving exercises the rule "store relative if the asset is in
@@ -365,8 +367,9 @@ func TestToOptionsMapping(t *testing.T) {
 	if !reflect.DeepEqual(opts.LockedColors, wantLocked) {
 		t.Errorf("LockedColors = %v, want %v", opts.LockedColors, wantLocked)
 	}
-	if len(opts.LockedTDs) != 2 || opts.LockedTDs[0] != td2 || opts.LockedTDs[1] != 1.0 {
-		t.Errorf("LockedTDs = %v, want [2.5 1.0]", opts.LockedTDs)
+	// The second slot has no TD, so it takes the opaque DefaultTD sentinel.
+	if len(opts.LockedTDs) != 2 || opts.LockedTDs[0] != td2 || opts.LockedTDs[1] != palette.DefaultTD {
+		t.Errorf("LockedTDs = %v, want [%v %v]", opts.LockedTDs, td2, float32(palette.DefaultTD))
 	}
 	if len(opts.WarpPins) != 1 || opts.WarpPins[0].SourceHex != "#112233" {
 		t.Errorf("WarpPins = %+v, want one valid pin", opts.WarpPins)
@@ -396,6 +399,11 @@ func TestToOptionsMapping(t *testing.T) {
 // that can't be resolved (here: nil manager) does NOT abort the conversion —
 // it degrades to an empty inventory and the run proceeds on the locked
 // palette slots, matching the old GUI buildOpts which never failed here.
+//
+// It also pins the marker the pipeline reads to tell that degraded state from
+// "no inventory requested at all": only the former must suppress the built-in
+// default color set, so the free slots can't be filled with filaments the user
+// doesn't own (see pipeline.buildPaletteConfig).
 func TestToOptionsInventoryDegrades(t *testing.T) {
 	s := Default()
 	s.InventoryCollection = "DefinitelyNotARealCollection"
@@ -405,6 +413,25 @@ func TestToOptionsInventoryDegrades(t *testing.T) {
 	}
 	if len(opts.InventoryColors) != 0 {
 		t.Errorf("expected empty inventory, got %d colors", len(opts.InventoryColors))
+	}
+	if !opts.InventoryUnavailable {
+		t.Error("named-but-missing collection did not set InventoryUnavailable; " +
+			"the pipeline would substitute its built-in color set")
+	}
+	if opts.InventoryCollection != "DefinitelyNotARealCollection" {
+		t.Errorf("InventoryCollection = %q, want the requested name for the warning", opts.InventoryCollection)
+	}
+
+	// No collection named = no inventory requested: not a degraded run, so the
+	// marker stays clear and the pipeline keeps its built-in default set.
+	s.InventoryCollection = ""
+	opts, err = ToOptions(s, nil)
+	if err != nil {
+		t.Fatalf("ToOptions with no inventory collection: %v", err)
+	}
+	if opts.InventoryUnavailable {
+		t.Error("empty inventory collection set InventoryUnavailable; " +
+			"that state means 'no inventory requested', not 'inventory missing'")
 	}
 }
 

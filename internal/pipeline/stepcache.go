@@ -161,6 +161,21 @@ type StageCache struct {
 	// that should have hit the cache.
 	diskWrites sync.WaitGroup
 
+	// memoMu guards every lazily-memoized field below (inputHash*,
+	// invContents*, mtlxSampler*, mtlxWarnedPath). Stage keys are NOT
+	// computed only on the pipeline worker: the Wails debug readers
+	// (SelectCellDiagnostics, DebugCellsSlabSVG, SplitPreview) query the
+	// cache without taking the app mutex, so they derive keys on a second
+	// goroutine while a run is in flight. Besides being a data race, a
+	// torn update (inputHashPath advanced while inputHash still holds the
+	// previous digest) would key blobs against the wrong file.
+	//
+	// Held only across one memo's check-recompute-store — the recompute
+	// is a stat plus a read of a small file — and never across a blob
+	// encode/decode. None of the memoized helpers calls another, so one
+	// non-reentrant mutex covers them all.
+	memoMu sync.Mutex
+
 	// inputHash caches sha256 of the current input file's contents so we
 	// don't re-hash on every key derivation within a session. Tracked by
 	// (path, mtime, size); a change to any forces a re-hash.
@@ -192,8 +207,31 @@ type StageCache struct {
 	// color" warnings: applyBaseColor and the Voxelize stage both
 	// build the override per run, and a malformed .mtlx would
 	// otherwise fire the same toast twice. Cleared whenever a
-	// different path is consulted.
+	// different path is consulted. Guarded by memoMu; use
+	// claimMaterialXWarn / clearMaterialXWarn rather than touching it
+	// directly, so tracker.Warn stays outside the lock.
 	mtlxWarnedPath string
+}
+
+// claimMaterialXWarn reports whether the caller owns the "ignoring
+// MaterialX base color" warning for path — true exactly once per
+// (session, path) until clearMaterialXWarn resets it.
+func (c *StageCache) claimMaterialXWarn(path string) bool {
+	c.memoMu.Lock()
+	defer c.memoMu.Unlock()
+	if c.mtlxWarnedPath == path {
+		return false
+	}
+	c.mtlxWarnedPath = path
+	return true
+}
+
+// clearMaterialXWarn re-arms the warning dedup so a later failure on a
+// path that currently resolves cleanly warns again.
+func (c *StageCache) clearMaterialXWarn() {
+	c.memoMu.Lock()
+	defer c.memoMu.Unlock()
+	c.mtlxWarnedPath = ""
 }
 
 // NewStageCache returns an empty stage cache with no disk persistence.
@@ -336,6 +374,10 @@ func (c *StageCache) Disk() *diskcache.Cache {
 // inventoryContents returns the inventory file's contents, memoized within
 // the session by (path, mtime, size). Returns "" if the file can't be read.
 // Used by stageFnv for paletteSettings, which is called many times per run.
+//
+// Safe to call from any goroutine: the memo is guarded by memoMu (the
+// stat happens outside the lock; only the check-recompute-store is
+// serialized).
 func (c *StageCache) inventoryContents(path string) string {
 	if path == "" {
 		return ""
@@ -344,6 +386,8 @@ func (c *StageCache) inventoryContents(path string) string {
 	if err != nil {
 		return ""
 	}
+	c.memoMu.Lock()
+	defer c.memoMu.Unlock()
 	if c.invContentsPath == path &&
 		c.invContentsMtime.Equal(info.ModTime()) && c.invContentsSize == info.Size() {
 		return c.invContents
@@ -362,11 +406,18 @@ func (c *StageCache) inventoryContents(path string) string {
 // inputContentHash returns a sha256 of opts.Input's contents, memoized within
 // the session by (path, mtime, size). Returns "" on stat or read failure;
 // callers treat that as "no disk caching for this run".
+//
+// Safe to call from any goroutine: the memo is guarded by memoMu, and the
+// (path, mtime, size, digest) tuple is only ever published as a unit, so a
+// concurrent key derivation can never see a digest that belongs to a
+// different file.
 func (c *StageCache) inputContentHash(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return ""
 	}
+	c.memoMu.Lock()
+	defer c.memoMu.Unlock()
 	if c.inputHash != "" && c.inputHashPath == path &&
 		c.inputHashMtime.Equal(info.ModTime()) && c.inputHashSize == info.Size() {
 		return c.inputHash
@@ -452,9 +503,9 @@ type loadOutput struct {
 	ExtentMM     float32 // native max bounding-box extent in mm (scale=1.0, size=unset)
 	// BaseColorAtlas is the packed atlas of per-triangle MaterialX
 	// bake patches used by the input preview when MaterialX is
-	// active. Recomputed in-place by applyBaseColor whenever the
-	// appliedBaseColor* tuple changes. Nil when no MaterialX
-	// override is active.
+	// active. Rebuilt by applyBaseColor (into its copy-on-write
+	// replacement) whenever the appliedBaseColor* tuple changes. Nil
+	// when no MaterialX override is active, and never persisted.
 	BaseColorAtlas *BaseColorAtlas
 	// appliedBaseColor / appliedBaseColorMaterialX{,TileMM,TriplanarSharpness}
 	// track the base-color override currently baked into
@@ -469,14 +520,18 @@ type loadOutput struct {
 	// markersValid reports whether the appliedBaseColor* fields above
 	// accurately describe what is currently baked into
 	// ColorModel.FaceBaseColor. True only for a loadOutput produced fresh
-	// by the Load stage body. It is unexported, so gob drops it on the disk
-	// round-trip: a decoded loadOutput always reads markersValid==false.
-	// That is the point — applyBaseColor can mutate FaceBaseColor in place
-	// after the async cache.set has already encoded the blob, so a decoded
-	// blob may hold baked colors while its (also-unexported) markers decode
-	// to the zero/pristine value. With markersValid false, applyBaseColor
-	// refuses to trust the pristine-looking markers and restores
-	// FaceBaseColor from the parse cache before reapplying the override.
+	// by the Load stage body (or by applyBaseColor's copy-on-write bake).
+	// It is unexported, so gob drops it on the disk round-trip: a decoded
+	// loadOutput always reads markersValid==false.
+	//
+	// That is the point — the markers cannot be trusted on a decoded blob.
+	// Blobs this build writes are pre-bake (applyBaseColor never touches
+	// the object handed to cache.set), but blobs left by older builds —
+	// which baked in place, racing the encoder — can hold baked colors
+	// behind markers that decode to the zero/pristine value. With
+	// markersValid false, applyBaseColor refuses to trust the
+	// pristine-looking markers and restores FaceBaseColor from the parse
+	// cache before reapplying the override.
 	markersValid bool
 }
 
@@ -856,11 +911,9 @@ func hashSplitSettings(c *StageCache, h hash.Hash64, opts Options) {
 // live in the Load fingerprint, picked up via the cumulative stage-key
 // cascade.
 func hashStickerSettings(c *StageCache, h hash.Hash64, opts Options) {
-	mtime, size := materialXFileStamp(opts.BaseColorMaterialX)
 	writeString(h, opts.BaseColor)
 	writeString(h, opts.BaseColorMaterialX)
-	binary.Write(h, binary.LittleEndian, mtime)
-	binary.Write(h, binary.LittleEndian, size)
+	writeFileStamp(h, opts.BaseColorMaterialX)
 	writeFloat64(h, opts.BaseColorMaterialXTileMM)
 	writeFloat64(h, opts.BaseColorMaterialXTriplanarSharpness)
 	// Cache-compat contract (same as hashLoadSettings): none→old false
@@ -872,10 +925,10 @@ func hashStickerSettings(c *StageCache, h hash.Hash64, opts Options) {
 	writeInt(h, len(opts.Stickers))
 	for _, s := range opts.Stickers {
 		writeString(h, s.ImagePath)
-		// Include image file mod time so changes to the PNG invalidate cache.
-		if info, err := os.Stat(s.ImagePath); err == nil {
-			binary.Write(h, binary.LittleEndian, info.ModTime().UnixNano())
-		}
+		// Stamp the image file (mtime + size, sentinel when unreadable) so
+		// edits to the PNG invalidate the cached decal geometry/texels — see
+		// writeFileStamp for why the size half is load-bearing.
+		writeFileStamp(h, s.ImagePath)
 		for _, c := range s.Center {
 			writeFloat64(h, c)
 		}
@@ -912,7 +965,6 @@ func hashStickerSettings(c *StageCache, h hash.Hash64, opts Options) {
 // builds (and thus which cap cells exist), so it must invalidate the
 // voxelize cache when toggled.
 func hashVoxelizeSettings(c *StageCache, h hash.Hash64, opts Options) {
-	mtime, size := materialXFileStamp(opts.BaseColorMaterialX)
 	cells := voxelCellSizes(opts)
 	// Cache salt: bump when the slab-partition geometry changes in a
 	// way that the hashed settings below don't capture. "v2" = slab 0
@@ -966,8 +1018,7 @@ func hashVoxelizeSettings(c *StageCache, h hash.Hash64, opts Options) {
 	writeFloat32(h, cells.UpperZ)
 	writeString(h, opts.BaseColor)
 	writeString(h, opts.BaseColorMaterialX)
-	binary.Write(h, binary.LittleEndian, mtime)
-	binary.Write(h, binary.LittleEndian, size)
+	writeFileStamp(h, opts.BaseColorMaterialX)
 	writeFloat64(h, opts.BaseColorMaterialXTileMM)
 	writeFloat64(h, opts.BaseColorMaterialXTriplanarSharpness)
 	writeBool(h, opts.NoInteriorFaceFootprint)
@@ -1023,6 +1074,12 @@ func hashPaletteSettings(c *StageCache, h hash.Hash64, opts Options) {
 	for _, td := range opts.InventoryTDs {
 		writeFloat64(h, float64(td))
 	}
+	// An unresolvable inventory collection and "no inventory requested at all"
+	// both arrive here with the Inventory* slices empty, but select different
+	// palettes: the former fills no free slots, the latter selects from the
+	// built-in default color set (see buildPaletteConfig). Hash the flag or
+	// one state's palette gets served for the other.
+	writeBool(h, opts.InventoryUnavailable)
 	writeInt(h, len(opts.LockedTDs))
 	for _, td := range opts.LockedTDs {
 		writeFloat64(h, float64(td))
@@ -1034,6 +1091,15 @@ func hashPaletteSettings(c *StageCache, h hash.Hash64, opts Options) {
 	// pre-feature caches whose slot-0 choice used the old most-used-only rule.
 	writeString(h, "palette-infill-v1")
 	writeBool(h, opts.HonorTD)
+	// Whether we are dithering at all picks the selection OBJECTIVE: runPalette
+	// passes dithering = (Dither != "none") to voxel.ResolvePalette, which routes
+	// to the TD-aware hull scorer when true and weightedNearestScore +
+	// greedySwapSearch when false. The cumulative stage-key cascade does not
+	// cover it (StageDither's ID is higher than StagePalette's), so hash it here
+	// or toggling dither serves the palette selected for the other objective.
+	// Hash the boolean, not the mode string: switching between two real dither
+	// modes leaves the objective unchanged and must not rebuild this stage.
+	writeBool(h, opts.Dither != "none")
 	writeString(h, opts.InfillFilamentHex)
 	// TD-aware selection scores subsets on effective colors under the neighbor
 	// transmittance model: each entry composited toward the target-color mean by
@@ -1061,7 +1127,13 @@ func hashPaletteSettings(c *StageCache, h hash.Hash64, opts Options) {
 	// hull(nominals of the supporting vertices)) − hullDist), which charges a
 	// filament relied on ALONE for its full nominal distance while leaving
 	// filaments that bracket the target free.
-	writeString(h, "palette-td-aware-v9")
+	// v10: DefaultTD changed from 1.0 to 0 (unspecified TD = fully opaque).
+	// The GUI/settings path hashes the resolved TD values, but the
+	// inventory-FILE path parses TDs inside the palette stage from the raw
+	// file contents (hashed unchanged), so untagged inventory files flip
+	// from β≈0.62 to β=0 without any key byte moving — the salt forces the
+	// rebuild.
+	writeString(h, "palette-td-aware-v10")
 	writeFloat32(h, opts.LayerHeight)
 	writeFloat32(h, opts.ShellThicknessMM)
 	selEll, selKappa := simNeighborParams(opts.LayerHeight)
@@ -1171,19 +1243,28 @@ func hashMergeSettings(c *StageCache, h hash.Hash64, opts Options) {
 	writeString(h, "merge-cellidx-v1")
 }
 
-// materialXFileStamp returns the mtime (ns) and size (bytes) of the
-// MaterialX package file at path, or (0, 0) if the file is missing or
-// inaccessible. Used to invalidate the voxelize/sticker stage caches
-// when the .mtlx or .zip on disk changes.
-func materialXFileStamp(path string) (mtime, size int64) {
-	if path == "" {
-		return 0, 0
+// writeFileStamp hashes the on-disk identity of the file at path — its mtime
+// (ns) and size (bytes) — so editing the file in place invalidates the stage
+// key even though the path string (which callers hash separately) is unchanged.
+// Both halves matter: a timestamp-preserving copy (cp -p, rsync -a, a restored
+// backup) changes the size but not the mtime.
+//
+// An empty path writes the historical (0, 0) pair, so keys for the common
+// "no such file configured" case stay byte-compatible with existing caches.
+// A non-empty path that won't stat writes a distinct sentinel instead of
+// nothing, so an unreadable file can never hash identically to a readable one.
+func writeFileStamp(h hash.Hash64, path string) {
+	var mtime, size int64
+	if path != "" {
+		info, err := os.Stat(path)
+		if err != nil {
+			writeString(h, "stat-error")
+			return
+		}
+		mtime, size = info.ModTime().UnixNano(), info.Size()
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, 0
-	}
-	return info.ModTime().UnixNano(), info.Size()
+	binary.Write(h, binary.LittleEndian, mtime)
+	binary.Write(h, binary.LittleEndian, size)
 }
 
 // materialXSampler returns the parsed-and-compiled materialx.Sampler
@@ -1191,8 +1272,10 @@ func materialXFileStamp(path string) (mtime, size int64) {
 // mtime, size). Errors are cached so a malformed .mtlx isn't
 // re-attempted on every call. Returns (nil, nil) for an empty path.
 //
-// Same single-threaded-pipeline assumption as inventoryContents — no
-// mutex.
+// Guarded by memoMu like the other memos (see the field doc): the debug
+// readers resolve base-color overrides off the pipeline worker. The parse
+// runs under the lock, so two callers racing on a cold memo parse the
+// package once rather than twice.
 func (c *StageCache) materialXSampler(path string) (materialx.Sampler, error) {
 	if path == "" {
 		return nil, nil
@@ -1201,6 +1284,8 @@ func (c *StageCache) materialXSampler(path string) (materialx.Sampler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat %q: %w", path, err)
 	}
+	c.memoMu.Lock()
+	defer c.memoMu.Unlock()
 	if c.mtlxSamplerPath == path &&
 		c.mtlxSamplerMtime.Equal(info.ModTime()) &&
 		c.mtlxSamplerSize == info.Size() {
@@ -1306,7 +1391,10 @@ func (c *StageCache) getWithSource(stage StageID, opts Options) (any, hitSource)
 // Lifetime: after set returns, the caller's local pointer is the
 // only live decoded copy. The encoder goroutine reads it
 // concurrently with downstream stages; concurrent reads of immutable
-// data are race-free, but the caller must not mutate.
+// data are race-free, but the caller must not mutate. Post-processing
+// that needs to change a stage output goes through the stage's After
+// hook, which replaces the value copy-on-write rather than editing the
+// object the encoder is walking (see StageDef.After).
 func (c *StageCache) set(stage StageID, opts Options, output any) {
 	key := c.stageKey(stage, opts)
 	if key == "" || c.disk == nil {

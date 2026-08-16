@@ -10,9 +10,9 @@ import (
 // loadOutput's two meshes alias each other when alpha-wrap is off.
 // Gob serialization doesn't preserve pointer identity across struct
 // fields, so a naive round-trip would emit two copies and decode them
-// as two distinct pointers — a real correctness regression because
-// applyBaseColor (pipeline.go) branches on whether these pointers are
-// equal.
+// as two distinct pointers — a real correctness regression because the
+// base-color path (cloneForBaseColorBake, pipeline.go) branches on
+// whether these pointers are equal.
 //
 // The on-disk shape stores ColorModel always, plus a distinct copy of
 // Model only when it differs from ColorModel. On decode, a nil
@@ -25,13 +25,13 @@ type loadOutputOnDisk struct {
 	ExtentMM      float32
 	// The applied-base-color triple (appliedBaseColor,
 	// appliedBaseColorMaterialX, appliedBaseColorMaterialXTileMM) is
-	// intentionally not persisted: cache.set is called inside
-	// the Load stage body (before applyBaseColor runs), so the disk version's
-	// "applied" state is always pristine. On disk hit applyBaseColor
-	// sees the pristine triple and skips the reset-from-parse path
-	// (since lo.ColorModel is already pristine); only an in-session
-	// base-color change after lo's been mutated triggers a reset, and
-	// that path is satisfied by the in-memory parse cache.
+	// intentionally not persisted: cache.set is handed the Load stage
+	// body's output, and applyBaseColor bakes copy-on-write into a
+	// replacement rather than into that object, so what reaches this
+	// encoder is always the pristine pre-override state. Readers re-apply
+	// the override themselves (see applyBaseColor), and because the
+	// markers are unexported they decode as markersValid==false, which
+	// forces that restore-and-rebake rather than trusting them.
 }
 
 func (lo *loadOutput) GobEncode() ([]byte, error) {

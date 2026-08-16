@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"encoding/binary"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,18 +76,104 @@ func TestMaterialXSamplerMemoizedByFileStamp(t *testing.T) {
 	}
 }
 
-// TestMaterialXFileStampMissingPath is the boundary case for the
-// path-based MaterialX cache key: a missing or unstat-able path must
-// hash to (0, 0) so two missing-path Options collide consistently
-// (which is what we want — there's nothing to cache).
-func TestMaterialXFileStampMissingPath(t *testing.T) {
-	mtime, size := materialXFileStamp("/no/such/path.mtlx")
-	if mtime != 0 || size != 0 {
-		t.Errorf("missing path: got (%d, %d), want (0, 0)", mtime, size)
+// TestWriteFileStampBoundaries pins the stamp helper's three cases apart:
+// an empty path (nothing configured) keeps the historical (0, 0) bytes, an
+// unstat-able path writes a sentinel instead of nothing, and a readable file
+// stamps its own mtime/size. If the unreadable case aliased either of the
+// others, a stat-failing run would serve blobs built from a different file.
+func TestWriteFileStampBoundaries(t *testing.T) {
+	stamp := func(path string) uint64 {
+		h := fnv.New64a()
+		writeFileStamp(h, path)
+		return h.Sum64()
 	}
-	mtime, size = materialXFileStamp("")
-	if mtime != 0 || size != 0 {
-		t.Errorf("empty path: got (%d, %d), want (0, 0)", mtime, size)
+	empty := stamp("")
+	missing := stamp("/no/such/path.mtlx")
+	readable := stamp(writeMtlxTempFile(t, "<materialx version=\"1.39\"/>"))
+
+	if empty == missing {
+		t.Error("empty path and unstat-able path hashed identically; " +
+			"a stat failure would alias the no-file-configured key")
+	}
+	if readable == missing || readable == empty {
+		t.Error("a readable file hashed identically to a missing/empty path")
+	}
+
+	// The empty-path bytes are a cache-compat contract: existing MaterialX
+	// keys (the overwhelmingly common no-.mtlx case) must not shift.
+	h := fnv.New64a()
+	binary.Write(h, binary.LittleEndian, int64(0))
+	binary.Write(h, binary.LittleEndian, int64(0))
+	if empty != h.Sum64() {
+		t.Error("empty-path stamp is no longer the historical (0, 0) int64 pair; " +
+			"every voxelize/sticker cache entry without a MaterialX file just went stale")
+	}
+}
+
+// TestStickerStageKeyDependsOnImageSize covers the timestamp-preserving
+// replacement (cp -p, rsync -a, a restored backup): the sticker PNG's bytes
+// change but its mtime doesn't, so an mtime-only stamp would serve decal
+// geometry and texels built from the old image.
+func TestStickerStageKeyDependsOnImageSize(t *testing.T) {
+	c := NewStageCache()
+	img := filepath.Join(t.TempDir(), "sticker.png")
+	if err := os.WriteFile(img, []byte("small"), 0644); err != nil {
+		t.Fatalf("write sticker: %v", err)
+	}
+	stamped := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(img, stamped, stamped); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	opts := Options{
+		Input: "model.glb",
+		Stickers: []Sticker{
+			{ImagePath: img, Mode: "unfold", Scale: 1, MaxAngle: 90},
+		},
+	}
+	before := c.stageFnv(StageSticker, opts)
+
+	// Replace the contents, restoring the original mtime exactly.
+	if err := os.WriteFile(img, []byte("a considerably longer image"), 0644); err != nil {
+		t.Fatalf("rewrite sticker: %v", err)
+	}
+	if err := os.Chtimes(img, stamped, stamped); err != nil {
+		t.Fatalf("restore mtime: %v", err)
+	}
+	if c.stageFnv(StageSticker, opts) == before {
+		t.Error("StageSticker key survived a same-mtime sticker image replacement; " +
+			"stale decal geometry would be served from cache")
+	}
+
+	// An unreadable image must not hash like any readable one either.
+	if err := os.Remove(img); err != nil {
+		t.Fatalf("remove sticker: %v", err)
+	}
+	if c.stageFnv(StageSticker, opts) == before {
+		t.Error("StageSticker key for a missing sticker image collided with a readable one")
+	}
+}
+
+// TestPaletteStageKeyDependsOnDithering guards the selection objective:
+// runPalette hands voxel.ResolvePalette dithering = (Dither != "none"), which
+// picks between two different searches. Dither's StageID is higher than
+// Palette's, so the cumulative cascade can't cover it — the palette key must
+// carry the flag itself. Switching between two real dither modes leaves the
+// objective (and so the key) alone.
+func TestPaletteStageKeyDependsOnDithering(t *testing.T) {
+	c := NewStageCache()
+	none := Options{Input: "model.glb", NumColors: 4, Dither: "none"}
+	fs := none
+	fs.Dither = "fs"
+	riemersma := none
+	riemersma.Dither = "riemersma"
+
+	if c.stageFnv(StagePalette, none) == c.stageFnv(StagePalette, fs) {
+		t.Error("StagePalette key did not change between dither=none and dither=fs; " +
+			"the palette selected for one objective would be served for the other")
+	}
+	if c.stageFnv(StagePalette, fs) != c.stageFnv(StagePalette, riemersma) {
+		t.Error("StagePalette key changed between two real dither modes; " +
+			"the selection objective is identical, so the palette must not rebuild")
 	}
 }
 
