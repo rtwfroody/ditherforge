@@ -362,11 +362,19 @@ func topSamples(samples []WeightedLabSample, maxN int) []WeightedLabSample {
 	return result
 }
 
-// DefaultTD is the transmission distance (mm) assumed for a filament whose
-// TD is not specified. It is the opaque end of the scale: at the dither's
-// nominal optical thickness this yields opacity ~1, so untagged palettes
-// behave exactly as they did before TD existed.
-const DefaultTD = 1.0
+// DefaultTD is the transmission distance (mm) recorded for a filament whose TD
+// is not specified. It is 0 — the sentinel every TD consumer reads as FULLY
+// OPAQUE. TDLeak, NeighborLeak, normSelTD and the pipeline's normInfillTD all
+// map a non-positive td to "no leak", so an untagged filament gets β = 0,
+// NewDitherModel's `beta <= 0` skip applies, and the dither is bit-identical
+// to its pre-TD behavior. Translucency has to be stated to be modeled.
+//
+// It used to be 1.0 mm, which read as opaque only under the OLD per-cell model
+// α = 1 − 10^(−t/TD) at nominal thickness t = 1.0 (α ≈ 0.9). Under the current
+// neighbor model TD = 1.0 means β = 10^(−0.206/1.0) ≈ 0.62 — a strongly
+// leaking filament — so the old default silently washed every untagged palette
+// toward its neighbors.
+const DefaultTD = 0.0
 
 // InventoryEntry holds a color from an inventory file with an optional label.
 type InventoryEntry struct {
@@ -381,8 +389,8 @@ type InventoryEntry struct {
 // the Panchroma/HueForge convention used by the built-in collections: a
 // leading bare number is the TD and the rest is the label. An explicit
 // "td=<float>" token is also accepted anywhere as a fallback. When neither is
-// present (e.g. "#A79E82 Tan") DefaultTD is returned and the whole remainder
-// is the label.
+// present (e.g. "#A79E82 Tan") DefaultTD — opaque — is returned and the whole
+// remainder is the label.
 func parseTDAndLabel(rest string) (float32, string) {
 	fields := strings.Fields(rest)
 	if len(fields) == 0 {

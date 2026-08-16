@@ -26,7 +26,8 @@ import (
 // ResolvePalette returns the resolved palette colors, a parallel slice of
 // per-color transmission distances (mm), per-color labels, a display string,
 // and any error. The TD slice feeds the opacity-weighted dither; entries
-// default to palette.DefaultTD when the source had no TD.
+// default to palette.DefaultTD (opaque, no neighbor leak) when the source had
+// no TD.
 func ResolvePalette(ctx context.Context, cells []ActiveCell, pcfg PaletteConfig, dithering bool, tracker progress.Tracker) ([][3]uint8, []float32, []string, string, error) {
 	lockedColors := make([][3]uint8, len(pcfg.Locked))
 	lockedTDs := make([]float32, len(pcfg.Locked))

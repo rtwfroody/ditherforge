@@ -18,13 +18,13 @@
   let editIndex = $state(-1);
   let editHex = $state('');
   let editLabel = $state('');
-  let editTD = $state(1);
+  let editTD = $state(0);
   let editError = $state('');
 
-  // Default transmission distance (mm) for a newly added filament; matches
-  // the backend's opaque DefaultTD so new colors don't change dither output
-  // until the user gives them a real TD.
-  const DEFAULT_TD = 1;
+  // Default transmission distance (mm) for a newly added filament: 0, matching
+  // the backend's palette.DefaultTD sentinel for "opaque, no neighbor leak", so
+  // new colors don't change dither output until the user gives them a real TD.
+  const DEFAULT_TD = 0;
 
   async function addColor() {
     if (!colorInput.trim() || !collectionStore.activeCollection) return;
@@ -201,7 +201,7 @@
                 <Input
                   id="edit-td"
                   type="number"
-                  min="0.1"
+                  min="0"
                   step="0.1"
                   bind:value={editTD}
                   onkeydown={handleEditKeydown}
@@ -209,8 +209,9 @@
                 />
               </div>
               <p class="text-[10px] text-muted-foreground leading-snug">
-                Transmission distance: higher = more translucent (light passes through, mixes less).
-                ~1 = opaque, ~4+ = see-through. Affects how the color dithers.
+                Transmission distance: higher = more translucent (light passes through, mixes more
+                with neighbors). 0 = fully opaque (and the default when unset), ~1 = noticeably
+                translucent, ~4+ = see-through. Affects how the color dithers.
               </p>
               {#if editError}
                 <p class="text-xs text-destructive">{editError}</p>

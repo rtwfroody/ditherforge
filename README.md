@@ -59,7 +59,8 @@ travels through it before being absorbed. Higher TD means more translucent.
 DitherForge uses it to pick better palettes, to weight the dither, and to
 preview what the print will actually look like — see
 [How to Handle Translucent Filaments](#how-to-handle-translucent-filaments).
-New colors default to TD 1.0 (treated as opaque).
+New colors default to TD 0, which means fully opaque: a filament is only
+modeled as translucent once you give it a real TD.
 
 Use **Filaments > Import...** to load a collection from a plain-text file.
 Each line is a color, an optional TD, and an optional label:
@@ -843,7 +844,7 @@ solid-color regions.
 | Custom collections | Created via Filaments > New... or Filaments > Import... |
 | Import format | Plain text, one color per line: `#RRGGBB [TD] [Label]`, e.g. `#FF0000 1.9 Red`. The TD is optional (omitted = opaque); `td=1.9` anywhere on the line also works. Lines starting with `# ` are comments. |
 | Editing | Click a swatch in the collection editor to change its hex value, label, or **TD (mm)** |
-| TD | Transmission distance in mm: how far light travels through the filament before being absorbed. Higher = more translucent. Defaults to 1.0 for colors with no TD. |
+| TD | Transmission distance in mm: how far light travels through the filament before being absorbed. Higher = more translucent. Colors with no TD default to 0 = fully opaque, so an untagged collection dithers exactly as it would with translucency modeling off. |
 
 ### Translucency (TD)
 

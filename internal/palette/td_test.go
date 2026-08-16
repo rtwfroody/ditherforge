@@ -59,3 +59,26 @@ func TestBuiltinPanchromaBasicTD(t *testing.T) {
 		t.Errorf("tan = {TD %v, %q}", entries[2].TD, entries[2].Label)
 	}
 }
+
+// TestDefaultTDIsOpaque pins the meaning of an UNSPECIFIED transmission
+// distance: DefaultTD must produce zero leak in every model that reads a TD,
+// so an untagged palette prints its nominal colors (pre-TD behavior) instead
+// of being modeled as a translucent filament. The old default of 1.0 mm would
+// fail this — under the neighbor model it leaks β = 10^(−0.206/1.0) ≈ 0.62.
+func TestDefaultTDIsOpaque(t *testing.T) {
+	if b := NeighborLeak(DefaultTD, DefaultNeighborPathMM); b != 0 {
+		t.Errorf("NeighborLeak(DefaultTD) = %v, want 0 (opaque)", b)
+	}
+	if l := TDLeak(DefaultTD, 0.2, 0.84); l != 0 {
+		t.Errorf("TDLeak(DefaultTD) = %v, want 0 (opaque)", l)
+	}
+	if n := normSelTD(DefaultTD); n != 0 {
+		t.Errorf("normSelTD(DefaultTD) = %v, want 0 (opaque)", n)
+	}
+
+	// An explicitly stated translucency still leaks — the default is opaque,
+	// but the model itself is untouched.
+	if b := NeighborLeak(4.3, DefaultNeighborPathMM); b <= 0.5 {
+		t.Errorf("NeighborLeak(4.3) = %v, want a substantial leak", b)
+	}
+}
