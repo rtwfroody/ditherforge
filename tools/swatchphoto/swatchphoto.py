@@ -554,9 +554,30 @@ def load_manifest(path: str) -> Manifest:
         row_count=int(m["rowCount"]),
         rank=rank,
     )
+    # Plates are identified by their [labelA, labelB] pair, so the filament dict
+    # MUST be keyed by a label that is both present and unique. An empty or
+    # duplicated label collapses two filaments onto one dict entry, which either
+    # trips the n_plates_identified check or silently fits ℓ/κ against the wrong
+    # colors. DitherForge resolves this at export time (empty -> hex, collisions
+    # disambiguated); reject old or hand-edited manifests instead of guessing.
+    labels = [p.get("label", "") for p in m["palette"]]
+    bad = [i for i, lbl in enumerate(labels) if not lbl]
+    dupes = sorted({lbl for lbl in labels if lbl and labels.count(lbl) > 1})
+    if bad or dupes:
+        detail = []
+        if bad:
+            detail.append("empty at palette index " + ", ".join(str(i) for i in bad))
+        if dupes:
+            detail.append("duplicated: " + ", ".join(repr(d) for d in dupes))
+        raise SystemExit(
+            f"{path}: manifest contains empty/duplicate filament labels "
+            f"({'; '.join(detail)}); re-export the swatch plates with a current "
+            "DitherForge build, which resolves empty labels to the hex string and "
+            "disambiguates collisions at export time"
+        )
     fils = {}
-    for p in m["palette"]:
-        fils[p["label"]] = Filament(label=p["label"], hex=p["hex"], td=float(p["td"]))
+    for p, label in zip(m["palette"], labels):
+        fils[label] = Filament(label=label, hex=p["hex"], td=float(p["td"]))
     plates = []
     for pl in m["plates"]:
         secs = sorted(pl["sections"], key=lambda s: s["index"])

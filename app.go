@@ -379,10 +379,10 @@ type swatchManifest struct {
 	LayerMM    float32 `json:"layerMM"`
 	// Pattern-block dimensions. Blocks are one voxel cell wide and one print
 	// layer tall, so the pattern has layer-height granularity in Z.
-	BlockWidthMM  float64               `json:"blockWidthMM"`  // block width = the exact (unsnapped) voxel cell width
-	RowHeight0MM  float64               `json:"rowHeight0MM"`  // first-row (slab 0) height
-	RowHeightUpMM float64               `json:"rowHeightUpMM"` // height of rows above the first
-	RowCount      int                   `json:"rowCount"`      // number of pattern rows spanning the 10mm face
+	BlockWidthMM  float64 `json:"blockWidthMM"`  // block width = the exact (unsnapped) voxel cell width
+	RowHeight0MM  float64 `json:"rowHeight0MM"`  // first-row (slab 0) height
+	RowHeightUpMM float64 `json:"rowHeightUpMM"` // height of rows above the first
+	RowCount      int     `json:"rowCount"`      // number of pattern rows spanning the 10mm face
 	// PatternRank is the shared void-and-cluster blue-noise ranking over ONE
 	// section's block grid (rows outer, columns inner): PatternRank[row][col] holds
 	// every value in [0, rowCount*perSection) exactly once, where perSection =
@@ -654,11 +654,48 @@ func countChanged(a, b []int32) int {
 	return n
 }
 
+// swatchManifestLabels resolves one manifest label per palette filament.
+//
+// Filament labels are optional and not required to be unique: a color the user
+// typed as a bare hex (rather than picking it from a collection) carries no
+// label at all, and two collections can easily use the same name. The manifest
+// however IS keyed by label — swatchphoto builds a filament dict from the
+// palette entries and identifies each plate by its [labelA, labelB] pair — so
+// an empty or duplicated label silently collapses two filaments onto one entry
+// and fits the calibration against the wrong colors.
+//
+// Empty labels fall back to the filament's hex string; a label that still
+// collides gets its hex appended, then a numeric suffix if even that repeats.
+func swatchManifestLabels(pal []swatch.Filament) []string {
+	out := make([]string, len(pal))
+	used := make(map[string]bool, len(pal))
+	for i, fil := range pal {
+		base := strings.TrimSpace(fil.Label)
+		if base == "" {
+			base = strings.TrimSpace(fil.Hex)
+		}
+		if base == "" {
+			base = fmt.Sprintf("filament %d", i+1)
+		}
+		label := base
+		if used[label] && fil.Hex != "" {
+			label = base + " " + fil.Hex
+		}
+		for n := 2; used[label]; n++ {
+			label = fmt.Sprintf("%s (%d)", base, n)
+		}
+		used[label] = true
+		out[i] = label
+	}
+	return out
+}
+
 // buildSwatchManifest assembles the manifest from the exported output mesh and
 // its per-face assignments (post-snap): realized B coverage and the foreign
 // (non-pair) fraction per section.
 func buildSwatchManifest(opts pipeline.Options, plan swatch.Plan, verts [][3]float32, faces [][3]uint32, assignments []int32) *swatchManifest {
 	front, back := swatch.MeasureCoverage(plan, verts, faces, assignments)
+	labels := swatchManifestLabels(plan.Palette)
 
 	m := &swatchManifest{
 		AppVersion:    pipeline.VersionSemver,
@@ -670,14 +707,14 @@ func buildSwatchManifest(opts pipeline.Options, plan swatch.Plan, verts [][3]flo
 		RowHeightUpMM: plan.UpperZMM,
 		RowCount:      plan.Nrows(),
 		PatternRank:   plan.Rank,
-		Infill:        plan.Palette[0].Label,
+		Infill:        labels[0],
 	}
-	for _, fil := range plan.Palette {
-		m.Palette = append(m.Palette, swatchManifestColor{Label: fil.Label, Hex: fil.Hex, TD: fil.TD})
+	for i, fil := range plan.Palette {
+		m.Palette = append(m.Palette, swatchManifestColor{Label: labels[i], Hex: fil.Hex, TD: fil.TD})
 	}
 	for p, plate := range plan.Plates {
 		mp := swatchManifestPlate{
-			Pair:      [2]string{plan.Palette[plate.A].Label, plan.Palette[plate.B].Label},
+			Pair:      [2]string{labels[plate.A], labels[plate.B]},
 			YOffsetMM: plate.YOffsetMM,
 		}
 		for _, sec := range swatch.PlateSections() {
@@ -730,7 +767,14 @@ func (a *App) ProcessPipeline(s Settings, runID int64, force bool, reloadSeq int
 	// then send into the now-empty buffer-1 channel.
 	req := pipelineRequest{opts: opts, gen: runID}
 	select {
-	case <-a.reqCh:
+	case _, ok := <-a.reqCh:
+		// A receive on a CLOSED channel always succeeds, so the two-value
+		// form is what distinguishes "drained a pending request" from
+		// "shutdown closed the channel". Once closed the worker is gone and
+		// the send below would panic, so drop the request instead.
+		if !ok {
+			return
+		}
 	default:
 	}
 	a.reqCh <- req
@@ -739,6 +783,11 @@ func (a *App) ProcessPipeline(s Settings, runID int64, force bool, reloadSeq int
 // pipelineWorker is the single goroutine that processes pipeline requests.
 // It drains the channel to keep only the latest request, avoiding the
 // goroutine pile-up that would occur if each Wails call ran the pipeline.
+//
+// Every receive uses the two-value form: a receive on a closed channel is
+// always ready, so a one-value `case <-a.reqCh` in the drain select would
+// never fall through to `default` once shutdown closes the channel — the
+// loop would spin at 100% CPU handing zero-valued requests to processOne.
 func (a *App) pipelineWorker() {
 	for req := range a.reqCh {
 		// Drain any queued requests, keeping only the latest.
@@ -746,7 +795,13 @@ func (a *App) pipelineWorker() {
 	drain:
 		for {
 			select {
-			case newer := <-a.reqCh:
+			case newer, ok := <-a.reqCh:
+				if !ok {
+					// Closed by shutdown. Stop without processing: the
+					// received value is the zero request, and no new run
+					// should start once we're shutting down.
+					return
+				}
 				latest = newer
 			default:
 				break drain
@@ -1206,8 +1261,9 @@ func (a *App) Version() string {
 // Does NOT take a.mu — the worker holds that for the entire
 // duration of a pipeline run, and the slider drag rate (~60Hz)
 // can't tolerate that. lastOpts is read via atomic.Pointer; the
-// cache read is goroutine-safe (disk-backed, no shared in-memory
-// pointer with the worker).
+// cache read is goroutine-safe because StageCache guards its
+// lazily-memoized key-input fields with an internal mutex, so
+// read-only cache accessors may run concurrently with the worker.
 func (a *App) SplitPreview(s pipeline.SplitSettings) (*pipeline.SplitPreviewResult, error) {
 	last := a.lastOpts.Load()
 	if last == nil {
