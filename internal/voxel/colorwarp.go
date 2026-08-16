@@ -177,6 +177,41 @@ func autoSigma(sources [][3]float64) float64 {
 	return median / 2
 }
 
+// maxDupLabDist caps how far apart two pin sources may be and still count as
+// "duplicates". Pin sources are 8-bit RGB triplets, and the closest any two
+// *distinct* 8-bit colors get in go-colorful Lab space is 2.02e-4 (0.02 delta-E,
+// between #09FFFF and #0AFFFF). Capping below that guarantees the duplicate
+// check can never reject a pin set whose sources really are different colors,
+// so valid warps keep their exact numeric solution.
+const maxDupLabDist = 1e-4
+
+// duplicateSourcePins reports the first pair of pins whose source colors are
+// too close to distinguish at the sigma they are evaluated with. Such rows of
+// the Phi matrix are identical to within round-off, which makes the RBF system
+// singular. The tolerance is relative to the tighter of the two sigmas (the
+// kernel only resolves distances on the order of its own reach) and clamped by
+// maxDupLabDist.
+func duplicateSourcePins(sources [][3]float64, sigmas []float64) (int, int, bool) {
+	for i := range sources {
+		for j := i + 1; j < len(sources); j++ {
+			sigma := math.Min(sigmas[i], sigmas[j])
+			tol := math.Min(sigma*1e-3, maxDupLabDist)
+			dL := sources[i][0] - sources[j][0]
+			da := sources[i][1] - sources[j][1]
+			db := sources[i][2] - sources[j][2]
+			if math.Sqrt(dL*dL+da*da+db*db) < tol {
+				return i, j, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// hexRGB formats an RGB triplet as #RRGGBB for user-facing messages.
+func hexRGB(rgb [3]uint8) string {
+	return fmt.Sprintf("#%02X%02X%02X", rgb[0], rgb[1], rgb[2])
+}
+
 // rgbToLab converts an RGB triplet to go-colorful Lab values.
 func rgbToLab(rgb [3]uint8) (float64, float64, float64) {
 	c := colorful.Color{
@@ -224,9 +259,17 @@ func newRBFSystem(pins []ColorWarpPin) (*rbfSystem, error) {
 		}
 	}
 
+	// Near-duplicate sources make the Phi rows identical and the solve
+	// singular. Catch it here so the user gets an actionable message naming
+	// the offending pins instead of a raw "singular matrix" from the solver.
+	if i, j, ok := duplicateSourcePins(sources, sigmas); ok {
+		return nil, fmt.Errorf("color warp: pins %d and %d have nearly identical source colors (%s vs %s); remove or adjust one",
+			i+1, j+1, hexRGB(pins[i].Source), hexRGB(pins[j].Source))
+	}
+
 	sys, err := solveRBF(sources, deltas, sigmas)
 	if err != nil {
-		return nil, fmt.Errorf("color warp: %w", err)
+		return nil, fmt.Errorf("color warp: %w; check for duplicate or near-duplicate pin source colors", err)
 	}
 	return sys, nil
 }

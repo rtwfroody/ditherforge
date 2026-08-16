@@ -220,6 +220,11 @@
 
   const MAX_WARP_PINS = 8;
 
+  // Mirror of maxDupLabDist in colorwarp.go: the closest two *distinct* 8-bit
+  // colors ever get in Lab space is 2.02e-4, so a tolerance below that can only
+  // fire on genuinely duplicated pin sources.
+  const MAX_DUP_LAB_DIST = 1e-4;
+
   const warpUniforms = {
     uWarpPinCount: { value: 0 },
     uWarpSourceLab: { value: Array.from({length: MAX_WARP_PINS}, () => new THREE.Vector3()) },
@@ -356,10 +361,33 @@
     return median / 2;
   }
 
+  // Last warp warning we logged, so re-solving on every pin edit doesn't spam
+  // the console. Deliberately a plain `let` rather than $state:
+  // solveAndUpdateWarpUniforms runs inside an $effect, and reading + writing the
+  // same $state there throws at runtime.
+  let lastWarpWarning = '';
+
+  // There is no toast/status channel in this viewer, and the backend rejects the
+  // same pin sets with an equivalent message when the run starts, so the console
+  // is where an unsolvable warp surfaces. Previously these failures were silent:
+  // the preview quietly dropped the warp while the run died with a raw
+  // "singular matrix".
+  function warnWarp(msg: string) {
+    if (msg === lastWarpWarning) return;
+    lastWarpWarning = msg;
+    console.warn(`[${viewerId}] color warp: ${msg}`);
+  }
+
   function solveAndUpdateWarpUniforms(pins: WarpPin[]) {
-    const valid = pins.filter(p =>
-      /^#[0-9a-fA-F]{6}$/.test(p.sourceHex) && /^#[0-9a-fA-F]{6}$/.test(p.targetHex)
-    ).slice(0, MAX_WARP_PINS);
+    // Keep the original pin indices so warnings match the numbering the user
+    // (and the backend error) sees.
+    const validIndices = pins
+      .map((_, i) => i)
+      .filter(i =>
+        /^#[0-9a-fA-F]{6}$/.test(pins[i].sourceHex) && /^#[0-9a-fA-F]{6}$/.test(pins[i].targetHex)
+      )
+      .slice(0, MAX_WARP_PINS);
+    const valid = validIndices.map(i => pins[i]);
 
     if (valid.length === 0) {
       warpUniforms.uWarpPinCount.value = 0;
@@ -374,6 +402,24 @@
 
     const defaultSigma = computeAutoSigma(sources);
     const sigmas = valid.map(p => p.sigma > 0 ? p.sigma / 100 : defaultSigma);
+
+    // Near-duplicate sources make the Phi rows identical and the solve singular.
+    // Mirror of duplicateSourcePins in colorwarp.go.
+    for (let i = 0; i < valid.length; i++) {
+      for (let j = i + 1; j < valid.length; j++) {
+        const tol = Math.min(Math.min(sigmas[i], sigmas[j]) * 1e-3, MAX_DUP_LAB_DIST);
+        const dL = sources[i][0] - sources[j][0];
+        const da = sources[i][1] - sources[j][1];
+        const db = sources[i][2] - sources[j][2];
+        if (Math.sqrt(dL*dL + da*da + db*db) < tol) {
+          warnWarp(`pins ${validIndices[i] + 1} and ${validIndices[j] + 1} have nearly identical source colors `
+            + `(${valid[i].sourceHex.toUpperCase()} vs ${valid[j].sourceHex.toUpperCase()}); remove or adjust one. `
+            + `The preview is showing unwarped colors and the run will fail with the same error.`);
+          warpUniforms.uWarpPinCount.value = 0;
+          return;
+        }
+      }
+    }
 
     // Build Phi matrix: Gaussian with hard cutoff at reach radius.
     // phi(r) = exp(-4.5 * r²) for r < 1, else 0, where r = dist/sigma.
@@ -395,11 +441,18 @@
     for (let ch = 0; ch < 3; ch++) {
       const rhs = deltas.map(d => d[ch]);
       const w = jsGaussElim(phi, rhs);
-      if (!w) { warpUniforms.uWarpPinCount.value = 0; return; }
+      if (!w) {
+        warnWarp(`the pin set has no solution (singular matrix on channel ${ch}); `
+          + `check for duplicate or near-duplicate pin source colors. `
+          + `The preview is showing unwarped colors and the run will fail with the same error.`);
+        warpUniforms.uWarpPinCount.value = 0;
+        return;
+      }
       for (let i = 0; i < n; i++) weights[i][ch] = w[i];
     }
 
-    // Update uniforms.
+    // Update uniforms. The pin set solved, so a later failure warns again.
+    lastWarpWarning = '';
     warpUniforms.uWarpPinCount.value = n;
     for (let i = 0; i < MAX_WARP_PINS; i++) {
       if (i < n) {

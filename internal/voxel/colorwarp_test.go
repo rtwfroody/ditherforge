@@ -2,6 +2,7 @@ package voxel
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +141,74 @@ func TestColorTransformAdjustBeforeWarp(t *testing.T) {
 	}
 	if got := ct.Apply(black); colorDist(got, red) > 8 {
 		t.Errorf("adjust-before-warp: black+bright→white→red expected ~%v, got %v (dist %.1f)", red, got, colorDist(got, red))
+	}
+}
+
+func TestWarpDuplicateSourcePins(t *testing.T) {
+	// Two pins sharing a source color (different targets) make the RBF system
+	// singular. The error must name both 1-based pin indices and their source
+	// colors instead of leaking "singular matrix" from the solver.
+	src := [3]uint8{0x3A, 0x6F, 0xB2}
+	pins := []ColorWarpPin{
+		{Source: src, Target: [3]uint8{255, 0, 0}},
+		{Source: src, Target: [3]uint8{0, 255, 0}},
+	}
+	_, err := NewColorTransform(ColorAdjustment{}, pins)
+	if err == nil {
+		t.Fatal("expected an error for duplicate pin source colors")
+	}
+	msg := err.Error()
+	for _, want := range []string{"pins 1 and 2", "#3A6FB2"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not mention %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "singular matrix") {
+		t.Errorf("error %q leaks the raw solver failure", msg)
+	}
+
+	// The reported indices must point at the offending pair, not at pin 1.
+	red := [3]uint8{255, 0, 0}
+	pins = []ColorWarpPin{
+		{Source: [3]uint8{0, 255, 0}, Target: red},
+		{Source: src, Target: red},
+		{Source: src, Target: [3]uint8{0, 0, 255}},
+	}
+	_, err = NewColorTransform(ColorAdjustment{}, pins)
+	if err == nil {
+		t.Fatal("expected an error for duplicate pin source colors")
+	}
+	if !strings.Contains(err.Error(), "pins 2 and 3") {
+		t.Errorf("error %q does not name pins 2 and 3", err.Error())
+	}
+}
+
+func TestWarpDistinctPinsStillSolve(t *testing.T) {
+	// Well-separated pins are unaffected by the duplicate check.
+	red := [3]uint8{255, 0, 0}
+	blue := [3]uint8{0, 0, 255}
+	green := [3]uint8{0, 255, 0}
+	yellow := [3]uint8{255, 255, 0}
+	pins := []ColorWarpPin{
+		{Source: red, Target: blue},
+		{Source: green, Target: yellow},
+	}
+	if dist := colorDist(warpTo(t, pins, red), blue); dist > 5 {
+		t.Errorf("red→blue: dist %.1f from target", dist)
+	}
+
+	// The tightest possible case that is still legitimate: adjacent 8-bit
+	// colors (the closest two distinct sources can ever be). These must solve,
+	// even with a wide sigma that would otherwise scale the tolerance past
+	// their separation.
+	a := [3]uint8{0x09, 0xFF, 0xFF}
+	b := [3]uint8{0x0A, 0xFF, 0xFF}
+	pins = []ColorWarpPin{
+		{Source: a, Target: red, Sigma: 100},
+		{Source: b, Target: red, Sigma: 100},
+	}
+	if _, err := NewColorTransform(ColorAdjustment{}, pins); err != nil {
+		t.Errorf("adjacent but distinct pin sources should still solve: %v", err)
 	}
 }
 
