@@ -371,6 +371,14 @@
   // splitpreview.go so the rendered quad registers with the real cut.
   const cutPlanePreview = $derived.by((): CutPlanePreview | null => {
     if (!splitEnabled || !modelBBoxMin || !modelBBoxMax) return null;
+    // splitOffset is a fraction of the print extent, so without the extent
+    // we cannot place the plane. Treating the unknown extent as 0 would
+    // silently draw the quad through the bbox centre no matter where the
+    // slider sits — a preview that disagrees with the real cut. Hide it
+    // instead; the derived chain re-runs (and the quad appears) as soon as
+    // the backend reports nativeExtentMM.
+    const ext = scaledMaxExtentMM;
+    if (!ext || ext <= 0) return null;
     const axis = splitAxis;
     const { normal, u, v } = tiltedFrame(axis, splitTiltA, splitTiltB);
     const { u: u0, v: v0 } = axisBasis(axis);
@@ -393,7 +401,7 @@
       minV0 = Math.min(minV0, dv); maxV0 = Math.max(maxV0, dv);
     }
     const cu = (minU0 + maxU0) / 2, cv = (minV0 + maxV0) / 2;
-    const offAxis = splitOffset * (scaledMaxExtentMM ?? 0);
+    const offAxis = splitOffset * ext;
     const n0: Vec3 = [0, 0, 0];
     n0[axis] = 1;
     const pivot: Vec3 = [
