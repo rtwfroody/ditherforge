@@ -39,11 +39,37 @@ type Manager struct {
 func NewManager() (*Manager, error) {
 	m := &Manager{}
 
-	// Load embedded built-ins.
+	builtins, err := loadBuiltins()
+	if err != nil {
+		return nil, err
+	}
+	m.builtins = builtins
+
+	// Set up user collections directory.
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("finding config directory: %w", err)
+	}
+	m.dir = filepath.Join(configDir, "ditherforge", "collections")
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating collections directory: %w", err)
+	}
+
+	// Ensure the Inventory collection exists with default colors.
+	if err := m.ensureInventory(); err != nil {
+		return nil, fmt.Errorf("creating inventory collection: %w", err)
+	}
+
+	return m, nil
+}
+
+// loadBuiltins parses the embedded built-in collections.
+func loadBuiltins() ([]Collection, error) {
 	entries, err := builtinFS.ReadDir("builtins")
 	if err != nil {
 		return nil, fmt.Errorf("reading built-in collections: %w", err)
 	}
+	var builtins []Collection
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".txt") {
 			continue
@@ -66,29 +92,39 @@ func NewManager() (*Manager, error) {
 			}
 		}
 		name = strings.Join(words, " ")
-		m.builtins = append(m.builtins, Collection{
+		builtins = append(builtins, Collection{
 			Name:    name,
 			Entries: inv,
 			BuiltIn: true,
 		})
 	}
+	return builtins, nil
+}
 
-	// Set up user collections directory.
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		return nil, fmt.Errorf("finding config directory: %w", err)
+// validateName rejects collection names that cannot be stored safely as
+// "<name>.txt" inside the collections directory. Names come from the GUI
+// and CLI, so this is the single choke point that keeps a name from
+// escaping m.dir (or from landing in a subdirectory List cannot enumerate).
+func validateName(name string) error {
+	if strings.TrimSpace(name) == "" ||
+		strings.ContainsAny(name, `/\`+"\x00") ||
+		name == "." || name == ".." ||
+		filepath.Base(name) != name {
+		return fmt.Errorf("invalid collection name %q", name)
 	}
-	m.dir = filepath.Join(configDir, "ditherforge", "collections")
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
-		return nil, fmt.Errorf("creating collections directory: %w", err)
-	}
+	return nil
+}
 
-	// Ensure the Inventory collection exists with default colors.
-	if err := m.ensureInventory(); err != nil {
-		return nil, fmt.Errorf("creating inventory collection: %w", err)
+// isBuiltinName reports whether name resolves to a built-in collection.
+// It uses the same comparison Get and List use, so a name this rejects is
+// exactly a name whose user file would be shadowed by a built-in.
+func (m *Manager) isBuiltinName(name string) bool {
+	for _, b := range m.builtins {
+		if b.Name == name {
+			return true
+		}
 	}
-
-	return m, nil
+	return false
 }
 
 // ensureInventory creates the Inventory collection if it doesn't exist,
@@ -172,6 +208,9 @@ func (m *Manager) Import(path string) (Collection, error) {
 	}
 
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if err := validateName(base); err != nil {
+		return Collection{}, err
+	}
 	dest := filepath.Join(m.dir, base+".txt")
 
 	// Avoid overwriting existing files.
@@ -208,13 +247,14 @@ func (m *Manager) Export(name, destPath string) error {
 
 // Delete removes a user collection. Returns an error for built-in or protected collections.
 func (m *Manager) Delete(name string) error {
+	if err := validateName(name); err != nil {
+		return err
+	}
 	if name == InventoryName {
 		return fmt.Errorf("cannot delete the %s collection", InventoryName)
 	}
-	for _, b := range m.builtins {
-		if b.Name == name {
-			return fmt.Errorf("cannot delete built-in collection %q", name)
-		}
+	if m.isBuiltinName(name) {
+		return fmt.Errorf("cannot delete built-in collection %q", name)
 	}
 	path := filepath.Join(m.dir, name+".txt")
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -225,13 +265,21 @@ func (m *Manager) Delete(name string) error {
 
 // Rename renames a user collection. Returns an error for built-in or protected collections.
 func (m *Manager) Rename(oldName, newName string) error {
+	if err := validateName(oldName); err != nil {
+		return err
+	}
+	if err := validateName(newName); err != nil {
+		return err
+	}
 	if oldName == InventoryName || newName == InventoryName {
 		return fmt.Errorf("cannot rename the %s collection", InventoryName)
 	}
-	for _, b := range m.builtins {
-		if b.Name == oldName {
-			return fmt.Errorf("cannot rename built-in collection %q", oldName)
-		}
+	if m.isBuiltinName(oldName) {
+		return fmt.Errorf("cannot rename built-in collection %q", oldName)
+	}
+	// A user file named after a built-in is permanently shadowed by Get/List.
+	if m.isBuiltinName(newName) {
+		return fmt.Errorf("%q is a built-in collection name", newName)
 	}
 	oldPath := filepath.Join(m.dir, oldName+".txt")
 	newPath := filepath.Join(m.dir, newName+".txt")
@@ -247,10 +295,11 @@ func (m *Manager) Rename(oldName, newName string) error {
 // Save writes entries to an existing user collection, replacing all colors.
 // Returns an error for built-in collections.
 func (m *Manager) Save(name string, entries []palette.InventoryEntry) error {
-	for _, b := range m.builtins {
-		if b.Name == name {
-			return fmt.Errorf("cannot modify built-in collection %q", name)
-		}
+	if err := validateName(name); err != nil {
+		return err
+	}
+	if m.isBuiltinName(name) {
+		return fmt.Errorf("cannot modify built-in collection %q", name)
 	}
 	path := filepath.Join(m.dir, name+".txt")
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -261,6 +310,14 @@ func (m *Manager) Save(name string, entries []palette.InventoryEntry) error {
 
 // Create creates a new empty user collection file.
 func (m *Manager) Create(name string, entries []palette.InventoryEntry) error {
+	if err := validateName(name); err != nil {
+		return err
+	}
+	// A user file named after a built-in is permanently shadowed by Get/List:
+	// it could never be read back, edited, or deleted.
+	if m.isBuiltinName(name) {
+		return fmt.Errorf("%q is a built-in collection name", name)
+	}
 	path := filepath.Join(m.dir, name+".txt")
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("collection %q already exists", name)
@@ -271,7 +328,8 @@ func (m *Manager) Create(name string, entries []palette.InventoryEntry) error {
 // writeFile writes inventory entries in the positional "#RRGGBB <td> Label"
 // format used by the built-in collections. TD is always emitted so the parser
 // never mistakes a numeric label (e.g. "2024 Edition") for a TD, and so the
-// value round-trips exactly.
+// value round-trips exactly — including the unset case, which is written as
+// palette.DefaultTD (0, opaque) and parses back to the same opaque 0.
 func (m *Manager) writeFile(path string, entries []palette.InventoryEntry) error {
 	var lines []string
 	for _, e := range entries {
