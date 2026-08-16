@@ -191,10 +191,17 @@ func Export(model *loader.LoadedModel, assignments []int32, outputPath string, p
 	if err != nil {
 		return fmt.Errorf("creating output file: %w", err)
 	}
-	defer f.Close()
-
 	zw := zip.NewWriter(f)
-	defer zw.Close()
+	// Safety net for the error returns below only; the success path calls
+	// closeZip, which checks both Close errors and clears this flag so
+	// nothing is closed twice.
+	finished := false
+	defer func() {
+		if !finished {
+			zw.Close()
+			f.Close()
+		}
+	}()
 
 	writeEntry := func(name, content string) error {
 		w, err := zw.CreateHeader(&zip.FileHeader{
@@ -265,6 +272,25 @@ func Export(model *loader.LoadedModel, assignments []int32, outputPath string, p
 		}
 	}
 
+	finished = true
+	return closeZip(zw, f, outputPath)
+}
+
+// closeZip finalizes a zip archive and the file it writes to, returning the
+// first failure. zip.Writer.Close is what emits the central directory, so a
+// write error there (a full disk, a flaky network mount) means the file on
+// disk is an unreadable archive even though every entry "succeeded" into the
+// buffer — the error has to reach the caller instead of being dropped by a
+// bare `defer zw.Close()`. Callers set their guard flag before calling so the
+// deferred safety-net close does not close either handle a second time.
+func closeZip(zw *zip.Writer, f *os.File, outputPath string) error {
+	if err := zw.Close(); err != nil {
+		f.Close()
+		return fmt.Errorf("finalizing 3MF archive %s: %w", outputPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing %s: %w", outputPath, err)
+	}
 	return nil
 }
 

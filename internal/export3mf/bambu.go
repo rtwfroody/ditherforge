@@ -112,12 +112,19 @@ func exportBambu(
 
 	f, err := os.Create(outputPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("creating output file: %w", err)
 	}
-	defer f.Close()
-
 	zw := zip.NewWriter(f)
-	defer zw.Close()
+	// Safety net for the error returns below only; the success path calls
+	// closeZip, which checks both Close errors and clears this flag so
+	// nothing is closed twice.
+	finished := false
+	defer func() {
+		if !finished {
+			zw.Close()
+			f.Close()
+		}
+	}()
 
 	writeText := func(name, content string) error {
 		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate})
@@ -171,7 +178,8 @@ func exportBambu(
 		}
 	}
 
-	return nil
+	finished = true
+	return closeZip(zw, f, outputPath)
 }
 
 // diameterFloat returns the nozzle's parsed diameter as a float64, or 0.4 if
