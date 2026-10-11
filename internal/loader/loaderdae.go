@@ -94,14 +94,15 @@ func LoadDAEZip(zipPath string, objectIndex int) (*LoadedModel, error) {
 // --- COLLADA XML schema (the subset we consume) ---
 
 type daeCollada struct {
-	XMLName    xml.Name         `xml:"COLLADA"`
-	Asset      daeAsset         `xml:"asset"`
-	Images     []daeImage       `xml:"library_images>image"`
-	Materials  []daeMaterial    `xml:"library_materials>material"`
-	Effects    []daeEffect      `xml:"library_effects>effect"`
-	Geometries []daeGeometry    `xml:"library_geometries>geometry"`
-	LibNodes   []daeNode        `xml:"library_nodes>node"`
-	Scenes     []daeVisualScene `xml:"library_visual_scenes>visual_scene"`
+	XMLName     xml.Name         `xml:"COLLADA"`
+	Asset       daeAsset         `xml:"asset"`
+	Images      []daeImage       `xml:"library_images>image"`
+	Materials   []daeMaterial    `xml:"library_materials>material"`
+	Effects     []daeEffect      `xml:"library_effects>effect"`
+	Geometries  []daeGeometry    `xml:"library_geometries>geometry"`
+	Controllers []daeController  `xml:"library_controllers>controller"`
+	LibNodes    []daeNode        `xml:"library_nodes>node"`
+	Scenes      []daeVisualScene `xml:"library_visual_scenes>visual_scene"`
 }
 
 type daeAsset struct {
@@ -175,6 +176,25 @@ type daeGeometry struct {
 	} `xml:"mesh"`
 }
 
+// daeController is a skin or morph wrapped around a base geometry. Only the
+// base mesh reference and the skin's bind-shape matrix are consumed: the model
+// is loaded in its bind pose, so joints and weights are ignored.
+type daeController struct {
+	ID   string `xml:"id,attr"`
+	Skin *struct {
+		Source          string `xml:"source,attr"`
+		BindShapeMatrix string `xml:"bind_shape_matrix"`
+	} `xml:"skin"`
+	Morph *struct {
+		Source string `xml:"source,attr"`
+	} `xml:"morph"`
+}
+
+// maxControllerHops bounds how many controllers a controller→source chain may
+// pass through before reaching a geometry. Real files nest at most a skin over
+// a morph; the limit only exists to stop a reference cycle.
+const maxControllerHops = 8
+
 type daeSource struct {
 	ID    string `xml:"id,attr"`
 	Float struct {
@@ -228,7 +248,10 @@ type daeNode struct {
 	Scale     []string              `xml:"scale"`
 	Children  []daeNode             `xml:"node"`
 	Instances []daeInstanceGeometry `xml:"instance_geometry"`
-	NodeRefs  []struct {
+	// ControllerInstances are skinned/morphed instances (rigged characters);
+	// they carry the same bind_material block as instance_geometry.
+	ControllerInstances []daeInstanceGeometry `xml:"instance_controller"`
+	NodeRefs            []struct {
 		URL string `xml:"url,attr"`
 	} `xml:"instance_node"`
 }
@@ -236,6 +259,16 @@ type daeNode struct {
 type daeInstanceGeometry struct {
 	URL       string                `xml:"url,attr"`
 	Materials []daeInstanceMaterial `xml:"bind_material>technique_common>instance_material"`
+}
+
+// materialBindings flattens the instance's <bind_material> into a material
+// symbol → material id map.
+func (inst *daeInstanceGeometry) materialBindings() map[string]string {
+	bind := make(map[string]string, len(inst.Materials))
+	for _, im := range inst.Materials {
+		bind[im.Symbol] = stripURIRef(im.Target)
+	}
+	return bind
 }
 
 type daeInstanceMaterial struct {
@@ -280,6 +313,57 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 	geomByID := make(map[string]*daeGeometry, len(doc.Geometries))
 	for i := range doc.Geometries {
 		geomByID[doc.Geometries[i].ID] = &doc.Geometries[i]
+	}
+
+	controllerByID := make(map[string]*daeController, len(doc.Controllers))
+	for i := range doc.Controllers {
+		controllerByID[doc.Controllers[i].ID] = &doc.Controllers[i]
+	}
+	// resolveController follows a controller to its base geometry and the
+	// bind-shape transform to apply to it. A skin's source may itself be a
+	// morph controller (and vice versa), so the chain is walked to a geometry;
+	// maxControllerHops guards against reference cycles. Memoized, so a
+	// controller instanced many times is walked once and one that doesn't
+	// resolve is reported once.
+	type resolvedController struct {
+		geom *daeGeometry // nil if the chain doesn't end at a known geometry
+		bind mat4
+	}
+	controllerCache := make(map[string]resolvedController)
+	resolveController := func(id string) (*daeGeometry, mat4, bool) {
+		if r, ok := controllerCache[id]; ok {
+			return r.geom, r.bind, r.geom != nil
+		}
+		r := resolvedController{bind: identity()}
+		cur := id
+		// One pass per controller on the chain, plus the pass that finds the
+		// geometry the last of them points at.
+	chain:
+		for hop := 0; hop <= maxControllerHops; hop++ {
+			if g, ok := geomByID[cur]; ok {
+				r.geom = g
+				break
+			}
+			c, ok := controllerByID[cur]
+			switch {
+			case !ok:
+				break chain
+			case c.Skin != nil:
+				if vals, err := parseFloat64s(c.Skin.BindShapeMatrix, 16); err == nil && len(vals) >= 16 {
+					r.bind = mul(r.bind, colladaMatrix(vals))
+				}
+				cur = stripURIRef(c.Skin.Source)
+			case c.Morph != nil:
+				cur = stripURIRef(c.Morph.Source)
+			default:
+				break chain
+			}
+		}
+		if r.geom == nil {
+			fmt.Printf("  Warning: COLLADA controller %q does not resolve to a mesh; skipping its instances\n", id)
+		}
+		controllerCache[id] = r
+		return r.geom, r.bind, r.geom != nil
 	}
 
 	// Resolve each material id to a flattened appearance, memoized.
@@ -411,7 +495,10 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 			}
 			pv := sources[posSrc]
 			ps := srcStride[posSrc]
-			if pv == nil || (posIdx+1)*ps > len(pv) || posIdx < 0 {
+			// Three components are read below, so a narrower stride (or a
+			// missing source, stride 0) can't be a position. Comparing against
+			// len/ps rather than multiplying keeps a huge index from wrapping.
+			if ps < 3 || posIdx < 0 || posIdx >= len(pv)/ps {
 				return 0, false
 			}
 			p := [3]float32{pv[posIdx*ps], pv[posIdx*ps+1], pv[posIdx*ps+2]}
@@ -425,7 +512,7 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 			if uvSrc != "" && uvIdx >= 0 {
 				uvv := sources[uvSrc]
 				us := srcStride[uvSrc]
-				if uvv != nil && (uvIdx+1)*us <= len(uvv) {
+				if us >= 2 && uvIdx < len(uvv)/us {
 					// COLLADA V origin is bottom-left; the sampler treats V=0 as
 					// the top row, so flip V.
 					uv = [2]float32{uvv[uvIdx*us], 1 - uvv[uvIdx*us+1]}
@@ -460,22 +547,31 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 					hasTex = true
 				}
 			}
+			// stride is max(offset)+1 for well-formed inputs, so an offset outside
+			// [0, stride) is a negative or overflowing attribute value.
+			if vertOff < 0 || vertOff >= stride {
+				return
+			}
+			if texOff >= stride {
+				texOff, hasTex = -1, false
+			}
 			rm := resolvedMaterialForSymbol(matSymbol, bind, resolveMaterial)
 			texIdx := -1
 			if rm.hasTexture && hasTex {
 				texIdx = resolveTexture(rm.texPath)
 			}
 
+			nCorner := len(indices) / stride
 			for _, tri := range triCorners {
 				var face [3]uint32
 				ok := true
 				for c := 0; c < 3; c++ {
 					corner := tri[c]
-					base := corner * stride
-					if base+stride > len(indices) {
+					if corner < 0 || corner >= nCorner {
 						ok = false
 						break
 					}
+					base := corner * stride
 					posIdx := indices[base+vertOff]
 					uvIdx := -1
 					if hasTex && texOff >= 0 {
@@ -546,6 +642,15 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 			var triCorners [][3]int
 			corner := 0
 			for _, vc := range vcounts {
+				// A polygon can't have more corners than the index stream has
+				// left. Without this a corrupt count walks corner negative or
+				// triangulates without bound.
+				if vc < 0 {
+					break
+				}
+				if rest := len(indices) - corner; vc > rest {
+					vc = rest
+				}
 				for k := 1; k+1 < vc; k++ {
 					triCorners = append(triCorners, [3]int{corner, corner + k, corner + k + 1})
 				}
@@ -567,7 +672,8 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 	}
 
 	// Walk the scene graph, accumulating node transforms, and emit each
-	// instance_geometry it references. depth guards against instance_node cycles.
+	// instance_geometry / instance_controller it references. depth guards
+	// against instance_node cycles.
 	const maxNodeDepth = 256
 	var visit func(n *daeNode, parent mat4, depth int)
 	visit = func(n *daeNode, parent mat4, depth int) {
@@ -578,16 +684,21 @@ func loadDAECore(daeBytes []byte, open func(name string) ([]byte, error)) (*Load
 		world := mul(parent, local)
 		for i := range n.Instances {
 			inst := &n.Instances[i]
-			gid := stripURIRef(inst.URL)
-			g, ok := geomByID[gid]
+			g, ok := geomByID[stripURIRef(inst.URL)]
 			if !ok {
 				continue
 			}
-			bind := make(map[string]string, len(inst.Materials))
-			for _, im := range inst.Materials {
-				bind[im.Symbol] = stripURIRef(im.Target)
+			emit(g, world, inst.materialBindings())
+		}
+		// Skinned instances are emitted in their bind pose: the base mesh
+		// through the skin's bind-shape matrix, with no joint deformation.
+		for i := range n.ControllerInstances {
+			inst := &n.ControllerInstances[i]
+			g, bindShape, ok := resolveController(stripURIRef(inst.URL))
+			if !ok {
+				continue
 			}
-			emit(g, world, bind)
+			emit(g, mul(world, bindShape), inst.materialBindings())
 		}
 		for i := range n.Children {
 			visit(&n.Children[i], world, depth+1)
@@ -861,7 +972,7 @@ func stripURIRef(s string) string {
 
 // parseFloat32s parses whitespace-separated floats. hint preallocates capacity.
 func parseFloat32s(s string, hint int) ([]float32, error) {
-	out := make([]float32, 0, hint)
+	out := make([]float32, 0, capHint(hint, s))
 	n := len(s)
 	i := 0
 	for i < n {
@@ -887,7 +998,7 @@ func parseFloat32s(s string, hint int) ([]float32, error) {
 
 // parseFloat64s parses whitespace-separated float64s.
 func parseFloat64s(s string, hint int) ([]float64, error) {
-	out := make([]float64, 0, hint)
+	out := make([]float64, 0, capHint(hint, s))
 	n := len(s)
 	i := 0
 	for i < n {
@@ -913,7 +1024,7 @@ func parseFloat64s(s string, hint int) ([]float64, error) {
 
 // parseInts parses whitespace-separated ints. hint preallocates capacity.
 func parseInts(s string, hint int) ([]int, error) {
-	out := make([]int, 0, hint)
+	out := make([]int, 0, capHint(hint, s))
 	n := len(s)
 	i := 0
 	for i < n {
@@ -935,6 +1046,19 @@ func parseInts(s string, hint int) ([]int, error) {
 		i = j
 	}
 	return out, nil
+}
+
+// capHint bounds a preallocation hint that came from a count attribute in the
+// file. s can't hold more than len(s)/2+1 values (each needs a byte and a
+// separator), so a bogus count — negative, or billions — never reaches make.
+func capHint(hint int, s string) int {
+	if limit := len(s)/2 + 1; hint > limit {
+		return limit
+	}
+	if hint < 0 {
+		return 0
+	}
+	return hint
 }
 
 func isASCIISpace(b byte) bool {

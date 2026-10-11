@@ -2,8 +2,10 @@ package loader
 
 import (
 	"archive/zip"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -259,6 +261,181 @@ func TestLoadDAE_Zip(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDAEModel(t, m)
+}
+
+// TestLoadDAE_SkinController checks that a rigged mesh, which a node references
+// through <instance_controller> rather than <instance_geometry>, loads in its
+// bind pose (bind-shape matrix applied) with its material bindings.
+func TestLoadDAE_SkinController(t *testing.T) {
+	const doc = `<?xml version="1.0"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="meter" meter="1"/><up_axis>Z_UP</up_axis></asset>
+  <library_effects><effect id="fx"><profile_COMMON><technique sid="common"><lambert>
+    <diffuse><color>1 0 0 1</color></diffuse>
+  </lambert></technique></profile_COMMON></effect></library_effects>
+  <library_materials><material id="mat"><instance_effect url="#fx"/></material></library_materials>
+  <library_geometries><geometry id="g"><mesh>
+    <source id="pos"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>
+    <triangles count="1" material="sym"><input offset="0" semantic="VERTEX" source="#v"/><p>0 1 2</p></triangles>
+  </mesh></geometry></library_geometries>
+  <library_controllers><controller id="skin"><skin source="#g">
+    <bind_shape_matrix>1 0 0 0  0 1 0 0  0 0 1 5  0 0 0 1</bind_shape_matrix>
+  </skin></controller></library_controllers>
+  <library_visual_scenes><visual_scene id="s"><node id="n">
+    <instance_controller url="#skin"><skeleton>#root</skeleton>
+      <bind_material><technique_common>
+        <instance_material symbol="sym" target="#mat"/>
+      </technique_common></bind_material>
+    </instance_controller>
+  </node></visual_scene></library_visual_scenes>
+</COLLADA>`
+	m, err := loadDAECore([]byte(doc), func(string) ([]byte, error) { return nil, os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Faces) != 1 {
+		t.Fatalf("faces = %d, want 1", len(m.Faces))
+	}
+	// 1 file unit = 1 m = 1000 mm; the bind-shape matrix lifts Z by 5 units.
+	for _, v := range m.Vertices {
+		if v[2] != 5000 {
+			t.Fatalf("vertex z = %v, want 5000 (bind-shape matrix not applied)", v[2])
+		}
+	}
+	if c := m.FaceBaseColor[0]; c != [4]uint8{255, 0, 0, 255} {
+		t.Fatalf("base color = %v, want red (material binding lost)", c)
+	}
+}
+
+// daeTestDoc wraps mesh, controller and scene-node fragments in a minimal Z-up,
+// metre-unit COLLADA document. mesh is the body of geometry "g"'s <mesh>.
+func daeTestDoc(mesh, controllers, nodes string) string {
+	return `<?xml version="1.0"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="meter" meter="1"/><up_axis>Z_UP</up_axis></asset>
+  <library_geometries><geometry id="g"><mesh>` + mesh + `</mesh></geometry></library_geometries>
+  <library_controllers>` + controllers + `</library_controllers>
+  <library_visual_scenes><visual_scene id="s">` + nodes + `</visual_scene></library_visual_scenes>
+</COLLADA>`
+}
+
+// daeTestTriangle is one triangle in the z=0 plane, for daeTestDoc's mesh.
+const daeTestTriangle = `
+    <source id="pos"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>
+    <triangles count="1"><input offset="0" semantic="VERTEX" source="#v"/><p>0 1 2</p></triangles>`
+
+// TestLoadDAE_ControllerChain checks a skin layered over a morph (blend shapes
+// under a skeleton): the chain resolves to the base mesh, and the bind-shape
+// matrix is applied before the node transform, not after. Instances whose
+// controller chain is cyclic or dangling are skipped rather than looping.
+func TestLoadDAE_ControllerChain(t *testing.T) {
+	doc := daeTestDoc(daeTestTriangle, `
+    <controller id="morph"><morph source="#g" method="NORMALIZED"/></controller>
+    <controller id="skin"><skin source="#morph">
+      <bind_shape_matrix>1 0 0 0  0 1 0 0  0 0 1 5  0 0 0 1</bind_shape_matrix>
+      <source id="joints"><Name_array id="ja" count="1">root</Name_array></source>
+    </skin></controller>
+    <controller id="loopA"><skin source="#loopB"/></controller>
+    <controller id="loopB"><morph source="#loopA"/></controller>`, `
+    <node id="n">
+      <matrix>2 0 0 0  0 2 0 0  0 0 2 0  0 0 0 1</matrix>
+      <instance_controller url="#skin"/>
+      <instance_controller url="#loopA"/>
+      <instance_controller url="#missing"/>
+    </node>`)
+	m, err := loadDAECore([]byte(doc), func(string) ([]byte, error) { return nil, os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Faces) != 1 {
+		t.Fatalf("faces = %d, want 1 (only the resolvable instance)", len(m.Faces))
+	}
+	// node·bind·v: (0 + 5) × 2 = 10 units = 10000 mm. bind·node·v would give 5000.
+	for _, v := range m.Vertices {
+		if v[2] != 10000 {
+			t.Fatalf("vertex z = %v, want 10000 (bind-shape matrix must apply before the node transform)", v[2])
+		}
+	}
+}
+
+// TestLoadDAE_ControllerChainDepth checks that the cycle guard doesn't reject a
+// legitimate chain: maxControllerHops controllers in a row still resolve.
+func TestLoadDAE_ControllerChainDepth(t *testing.T) {
+	var controllers strings.Builder
+	for i := 0; i < maxControllerHops; i++ {
+		src := "#g"
+		if i > 0 {
+			src = fmt.Sprintf("#c%d", i-1)
+		}
+		fmt.Fprintf(&controllers, `<controller id="c%d"><morph source="%s"/></controller>`, i, src)
+	}
+	doc := daeTestDoc(daeTestTriangle, controllers.String(),
+		fmt.Sprintf(`<node id="n"><instance_controller url="#c%d"/></node>`, maxControllerHops-1))
+	m, err := loadDAECore([]byte(doc), func(string) ([]byte, error) { return nil, os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Faces) != 1 {
+		t.Fatalf("faces = %d, want 1", len(m.Faces))
+	}
+}
+
+// TestLoadDAE_MalformedIndexData feeds the loader counts, offsets and strides
+// that disagree with the data they describe. Whatever it salvages, it must
+// return rather than panic or allocate without bound: a panic here takes the
+// whole app down.
+func TestLoadDAE_MalformedIndexData(t *testing.T) {
+	const pos = `
+    <source id="pos"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>`
+	const vertexInput = `<input offset="0" semantic="VERTEX" source="#v"/>`
+	cases := map[string]string{
+		"negative float_array count": `
+    <source id="pos"><float_array id="pa" count="-1">0 0 0 1 0 0 0 1 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>
+    <triangles count="1">` + vertexInput + `<p>0 1 2</p></triangles>`,
+		"huge float_array count": `
+    <source id="pos"><float_array id="pa" count="4000000000000">0 0 0 1 0 0 0 1 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>
+    <triangles count="1">` + vertexInput + `<p>0 1 2</p></triangles>`,
+		"negative triangles count": pos + `<triangles count="-1">` + vertexInput + `<p>0 1 2</p></triangles>`,
+		"negative polylist count":  pos + `<polylist count="-1">` + vertexInput + `<vcount>3</vcount><p>0 1 2</p></polylist>`,
+		"negative vcount":          pos + `<polylist count="3">` + vertexInput + `<vcount>3 -5 3</vcount><p>0 1 2 0 1 2</p></polylist>`,
+		"huge vcount":              pos + `<polylist count="1">` + vertexInput + `<vcount>9223372036854775807 3</vcount><p>0 1 2</p></polylist>`,
+		"negative VERTEX offset":   pos + `<triangles count="1"><input offset="-1" semantic="VERTEX" source="#v"/><p>0 1 2</p></triangles>`,
+		"position stride 2": `
+    <source id="pos"><float_array id="pa" count="6">0 0 1 0 0 1</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="2"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#pos"/></vertices>
+    <triangles count="1">` + vertexInput + `<p>0 1 2</p></triangles>`,
+		"texcoord stride 1": pos + `
+    <source id="uv"><float_array id="ua" count="3">0 1 0</float_array>
+      <technique_common><accessor source="#ua" count="3" stride="1"/></technique_common></source>
+    <triangles count="1">` + vertexInput + `<input offset="1" semantic="TEXCOORD" source="#uv"/><p>0 0 1 1 2 2</p></triangles>`,
+	}
+	for name, mesh := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := daeTestDoc(mesh, "", `<node id="n"><instance_geometry url="#g"/></node>`)
+			m, err := loadDAECore([]byte(doc), func(string) ([]byte, error) { return nil, os.ErrNotExist })
+			if err != nil {
+				return // rejecting the file is fine
+			}
+			for _, f := range m.Faces {
+				for _, vi := range f {
+					if int(vi) >= len(m.Vertices) {
+						t.Fatalf("face references vertex %d of %d", vi, len(m.Vertices))
+					}
+				}
+			}
+		})
+	}
 }
 
 // TestLoadDAE_RealFile loads the user's Nord Stage export end-to-end if present.

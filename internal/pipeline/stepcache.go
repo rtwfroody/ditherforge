@@ -815,6 +815,17 @@ func hashParseSettings(c *StageCache, h hash.Hash64, opts Options) {
 	// so without this salt a warm parse cache would keep dropping opaque-
 	// material transparent texels. Bumping it forces a fresh parse.
 	writeString(h, "alphamode-v1")
+	// Cache salt, COLLADA inputs only: "dae-controller-v1" = the COLLADA
+	// loader now emits <instance_controller> (skinned/morphed) meshes. A file
+	// that mixes static and rigged geometry parsed fine before, minus the
+	// rigged part, and nothing else in this key changes — so without the salt
+	// a warm parse cache would keep returning the incomplete model. Scoped by
+	// extension (a .zip may hold a .dae) so every other format's cache
+	// survives.
+	switch strings.ToLower(filepath.Ext(v.Input)) {
+	case ".dae", ".zip":
+		writeString(h, "dae-controller-v1")
+	}
 }
 
 func hashPreloadSettings(c *StageCache, h hash.Hash64, opts Options) {
