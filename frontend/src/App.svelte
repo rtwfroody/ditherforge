@@ -27,6 +27,7 @@
   import type { StickerUI } from '$lib/components/StickerPanel.svelte';
   import { SharedCamera } from '$lib/components/SharedCamera.svelte';
   import { contrastColor } from '$lib/utils';
+  import { formatSignificant } from '$lib/format';
   import type { CutPlanePreview } from '$lib/types';
   import {
     SPLIT_ORIENTATION_VALUES,
@@ -1276,6 +1277,39 @@
     return isFinite(k) && k > 0 ? nativeExtentMM * k : null;
   });
 
+  // Size and Scale are shown side by side. sizeMode names the authoritative
+  // (last-edited) field; the other shows a value derived from it via the
+  // native extent, rounded to 4 significant figures. Display-only: the
+  // pipeline still receives only sizeMode/sizeValue/scaleValue, so a derived
+  // value never triggers a re-run until the user pins it (see pinSizeField).
+  // '' when it can't be computed (no extent yet, or unparseable input).
+  const derivedSizeText = $derived.by((): string => {
+    if (sizeMode !== 'scale' || nativeExtentMM === null || nativeExtentMM <= 0) return '';
+    const k = parseFloat(scaleValue);
+    return isFinite(k) && k > 0 ? formatSignificant(nativeExtentMM * k) : '';
+  });
+  const derivedScaleText = $derived.by((): string => {
+    if (sizeMode !== 'size' || nativeExtentMM === null || nativeExtentMM <= 0) return '';
+    const s = parseFloat(sizeValue);
+    return isFinite(s) && s > 0 ? formatSignificant(s / nativeExtentMM) : '';
+  });
+
+  // Pressing Enter in the derived (muted) field pins it: its displayed,
+  // rounded value becomes the stored value and that field becomes
+  // authoritative. Pinning Scale this way stores the exact literal shown, so
+  // the same scale carries over unchanged when a different model is loaded.
+  function pinSizeField(mode: SizeMode, e: KeyboardEvent) {
+    if (e.key !== 'Enter' || sizeMode === mode) return;
+    if (mode === 'size') {
+      if (derivedSizeText === '') return;
+      sizeValue = derivedSizeText;
+    } else {
+      if (derivedScaleText === '') return;
+      scaleValue = derivedScaleText;
+    }
+    sizeMode = mode;
+  }
+
   // Collapsed-header state summaries. Each is a muted one-liner shown to the
   // right of the section title (open or closed), derived purely from the
   // controls' bound state — presentation only, never feeds the pipeline.
@@ -2331,25 +2365,48 @@
             </div>
 
             <!-- Size / Scale on its own row -->
+            <!-- Both fields are always shown. The authoritative one (sizeMode)
+                 is bound to its stored value; the other shows a muted derived
+                 value. Each is ONE element with a function binding (not an
+                 {#if} swap) so typing in the derived field flips sizeMode
+                 without remounting the input and stealing focus. Focus/blur
+                 alone never fires the setter, so it never flips the mode. -->
             <div class="grid grid-cols-2 gap-x-4 gap-y-2 items-end">
-              <div class="flex items-center gap-3">
-                <label class="flex items-center gap-1.5 text-sm font-medium">
-                  <input type="radio" name="sizemode" value="size" checked={sizeMode === 'size'} onchange={() => { sizeMode = 'size'; }} />
-                  Size (mm)
-                </label>
-                <label class="flex items-center gap-1.5 text-sm font-medium">
-                  <input type="radio" name="sizemode" value="scale" checked={sizeMode === 'scale'} onchange={() => { sizeMode = 'scale'; }} />
-                  Scale
-                </label>
-                <HelpTip>
-                  Size sets the longest dimension of the output in millimeters. Scale multiplies the model's native size.
-                </HelpTip>
+              <div class="space-y-2">
+                <div class="flex items-center gap-1.5">
+                  <Label for="size">Size (mm)</Label>
+                  <HelpTip>
+                    Size sets the longest dimension of the output in millimeters. Scale multiplies the model's native size. Edit either one; the other updates to match. The one you edited last is kept when you load a different model (press Enter in the muted field to keep that one instead).
+                  </HelpTip>
+                </div>
+                <Input
+                  id="size"
+                  type="number"
+                  step={1}
+                  placeholder="—"
+                  class={sizeMode === 'size' ? '' : 'text-muted-foreground'}
+                  bind:value={
+                    () => (sizeMode === 'size' ? sizeValue : derivedSizeText),
+                    (v) => { sizeValue = v; sizeMode = 'size'; }
+                  }
+                  onkeydown={(e: KeyboardEvent) => pinSizeField('size', e)}
+                />
               </div>
-              {#if sizeMode === 'size'}
-                <Input id="size" bind:value={sizeValue} type="number" step={1} />
-              {:else}
-                <Input id="scale" bind:value={scaleValue} type="number" step={0.1} />
-              {/if}
+              <div class="space-y-2">
+                <Label for="scale">Scale</Label>
+                <Input
+                  id="scale"
+                  type="number"
+                  step={0.1}
+                  placeholder="—"
+                  class={sizeMode === 'scale' ? '' : 'text-muted-foreground'}
+                  bind:value={
+                    () => (sizeMode === 'scale' ? scaleValue : derivedScaleText),
+                    (v) => { scaleValue = v; sizeMode = 'scale'; }
+                  }
+                  onkeydown={(e: KeyboardEvent) => pinSizeField('scale', e)}
+                />
+              </div>
             </div>
 
             <!-- Base color: label spans both columns (matching the Printer section's
