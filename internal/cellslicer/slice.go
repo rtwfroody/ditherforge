@@ -362,17 +362,29 @@ func SlabSurfaceFootprints(ctx context.Context, model *loader.LoadedModel, plane
 // ok=true. A vertical wall's discarded area is ~0; a non-trivial value is
 // the breadcrumb that the filter touched something with real extent.
 func triBandXYPath(a, b, c [3]float32, zBot, zTop float32) (clipper.Path, bool, float32) {
-	poly := []([3]float32){a, b, c}
-	poly = clipPolyZHalf(poly, zBot, true)  // keep z >= zBot
-	poly = clipPolyZHalf(poly, zTop, false) // keep z <= zTop
-	if len(poly) < 3 {
+	pts := triBandXYPoints(a, b, c, zBot, zTop)
+	if pts == nil {
 		return nil, false, -1
 	}
-	pts := make([]Point2, len(poly))
-	for i, p := range poly {
-		pts[i] = Point2{p[0], p[1]}
-	}
 	sa := signedArea(pts)
+	if sliver, area := triBandXYSliver(pts, sa); sliver {
+		return nil, false, area
+	}
+	if sa < 0 {
+		for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
+			pts[i], pts[j] = pts[j], pts[i]
+		}
+	}
+	return pointsToClipperPath(pts), true, 0
+}
+
+// triBandXYSliver is triBandXYPath's thinness test on an in-band
+// projection pts with signed area sa. It returns whether the projection is
+// a degenerate near-vertical sliver, and its |area|. area/maxEdge2 is the
+// dimensionless aspect (≈0.43 for equilateral, →0 for a sliver). 1e-3
+// keeps every real surface patch and drops only near-collinear
+// vertical-wall projection noise.
+func triBandXYSliver(pts []Point2, sa float32) (bool, float32) {
 	area := absf32(sa)
 	var maxEdge2 float32
 	for i := range pts {
@@ -383,18 +395,135 @@ func triBandXYPath(a, b, c [3]float32, zBot, zTop float32) (clipper.Path, bool, 
 			maxEdge2 = e
 		}
 	}
-	// area/maxEdge2 is the dimensionless aspect (≈0.43 for equilateral,
-	// →0 for a sliver). 1e-3 keeps every real surface patch and drops only
-	// near-collinear vertical-wall projection noise.
-	if maxEdge2 == 0 || area < 1e-3*maxEdge2 {
-		return nil, false, area
+	return maxEdge2 == 0 || area < 1e-3*maxEdge2, area
+}
+
+// triBandXYPoints clips triangle a,b,c to the Z-slab [zBot,zTop] and
+// returns the XY projection of the in-band polygon (unoriented), or nil
+// when fewer than 3 vertices survive.
+func triBandXYPoints(a, b, c [3]float32, zBot, zTop float32) []Point2 {
+	poly := []([3]float32){a, b, c}
+	poly = clipPolyZHalf(poly, zBot, true)  // keep z >= zBot
+	poly = clipPolyZHalf(poly, zTop, false) // keep z <= zTop
+	if len(poly) < 3 {
+		return nil
 	}
-	if sa < 0 {
-		for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
-			pts[i], pts[j] = pts[j], pts[i]
+	pts := make([]Point2, len(poly))
+	for i, p := range poly {
+		pts[i] = Point2{p[0], p[1]}
+	}
+	return pts
+}
+
+// WallStripHalfWidthMM is the margin SlabWallStrips leaves around a
+// near-vertical wall. It only has to put the wall safely inside the
+// enclosing cell's clip prism (Manifold dedups coincident geometry at
+// 1µm; open edges use a 5µm bloat), so a few times OpenEdgeBloatMM is
+// plenty while staying far below a cell width — the strip extends the
+// adjacent cell a hair into solid, it does not create cells of its own.
+const WallStripHalfWidthMM = 4 * OpenEdgeBloatMM
+
+// SlabWallStrips returns, per slab, the near-vertical in-band surface that
+// SlabSurfaceFootprints discards as degenerate slivers (see
+// triBandXYPath), each widened to a strip that reaches halfWidth past the
+// sliver on every side. A vertical wall projects to a line, which has no
+// area and so vanishes from any footprint, but it is still surface that
+// cells must cover — and cover with margin: a wall lying exactly on a cell
+// boundary sits on the clip prism's side, where Manifold drops it. The
+// motivating case is a recessed panel whose top/bottom slab has a solid
+// neighbour plane on both sides of the recess back wall: the buried-
+// interior test's boundary is that very wall, so without the strip the
+// wall got no enclosing cell and the export had a hole.
+//
+// planes holds nSlabs+1 ascending boundaries; the result has nSlabs
+// entries, nil where a slab has no wall slivers. Cancellation and error
+// semantics match SlabSurfaceFootprints.
+func SlabWallStrips(ctx context.Context, model *loader.LoadedModel, planes []float32, halfWidth float32) ([]*Footprint, error) {
+	nSlabs := len(planes) - 1
+	if nSlabs < 1 {
+		return nil, nil
+	}
+	zLo, zHi := planes[0], planes[nSlabs]
+	perSlab := make([]clipper.Paths, nSlabs)
+	for fi, f := range model.Faces {
+		if fi%cancelCheckFaceStride == 0 && ctx.Err() != nil {
+			return nil, nil
+		}
+		a := model.Vertices[f[0]]
+		b := model.Vertices[f[1]]
+		c := model.Vertices[f[2]]
+		zMin := minf32(a[2], minf32(b[2], c[2]))
+		zMax := maxf32(a[2], maxf32(b[2], c[2]))
+		if zMax <= zLo || zMin >= zHi {
+			continue
+		}
+		ks := slabIndexForZ(planes, zMin)
+		ke := slabIndexForZ(planes, zMax)
+		if ks < 0 {
+			ks = 0
+		}
+		if ke < 0 {
+			ke = nSlabs - 1
+		}
+		for si := ks; si <= ke; si++ {
+			pts := triBandXYPoints(a, b, c, planes[si], planes[si+1])
+			if pts == nil {
+				continue
+			}
+			if sliver, _ := triBandXYSliver(pts, signedArea(pts)); !sliver {
+				continue
+			}
+			if p := sliverStripPath(pts, halfWidth); p != nil {
+				perSlab[si] = append(perSlab[si], p)
+			}
 		}
 	}
-	return pointsToClipperPath(pts), true, 0
+	return unionPerSlabFootprints(ctx, perSlab)
+}
+
+// sliverStripPath returns a CCW rectangle containing every point of the
+// near-collinear polygon pts with halfWidth to spare on all sides: the
+// polygon's oriented bounding box about its longest point-pair axis,
+// padded by halfWidth. nil if pts collapse to a single point.
+func sliverStripPath(pts []Point2, halfWidth float32) clipper.Path {
+	// Axis = the farthest-apart pair (pts has at most 5 vertices).
+	var ia, ib int
+	var best float64
+	for i := range pts {
+		for j := i + 1; j < len(pts); j++ {
+			dx := float64(pts[j][0] - pts[i][0])
+			dy := float64(pts[j][1] - pts[i][1])
+			if d := dx*dx + dy*dy; d > best {
+				best, ia, ib = d, i, j
+			}
+		}
+	}
+	if best == 0 {
+		return nil
+	}
+	l := math.Sqrt(best)
+	ox, oy := float64(pts[ia][0]), float64(pts[ia][1])
+	ux := (float64(pts[ib][0]) - ox) / l
+	uy := (float64(pts[ib][1]) - oy) / l
+	// Extents along the axis (u) and its left normal (v = (-uy, ux)).
+	uMin, uMax := 0.0, l
+	vMin, vMax := 0.0, 0.0
+	for _, p := range pts {
+		dx, dy := float64(p[0])-ox, float64(p[1])-oy
+		u := dx*ux + dy*uy
+		v := -dx*uy + dy*ux
+		uMin, uMax = math.Min(uMin, u), math.Max(uMax, u)
+		vMin, vMax = math.Min(vMin, v), math.Max(vMax, v)
+	}
+	h := float64(halfWidth)
+	uMin, uMax, vMin, vMax = uMin-h, uMax+h, vMin-h, vMax+h
+	corner := func(u, v float64) Point2 {
+		return Point2{float32(ox + u*ux - v*uy), float32(oy + u*uy + v*ux)}
+	}
+	// (u,v) is a right-handed frame, so this order is CCW.
+	return pointsToClipperPath([]Point2{
+		corner(uMin, vMin), corner(uMax, vMin), corner(uMax, vMax), corner(uMin, vMax),
+	})
 }
 
 // clipPolyZHalf clips a 3D polygon against a horizontal half-space using

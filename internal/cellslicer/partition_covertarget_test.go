@@ -23,7 +23,7 @@ func TestCoverTargetExcludesHiddenInterior(t *testing.T) {
 	t.Run("middle_slab", func(t *testing.T) {
 		// Solid neighbours on both sides: nothing is a cap surface, so the
 		// cover target is just the wall band, far smaller than the footprint.
-		_, cover, _ := PartitionSlabAnalytic(fp, fp, fp, cellSize)
+		_, cover, _ := PartitionSlabAnalytic(fp, fp, fp, nil, cellSize)
 		if cover == nil {
 			t.Fatal("nil cover target")
 		}
@@ -47,7 +47,7 @@ func TestCoverTargetExcludesHiddenInterior(t *testing.T) {
 		// No neighbour above (top of the model): the whole face is a cap,
 		// so the cover target is the entire footprint and the diagnostic
 		// correctly expects full coverage there.
-		_, cover, _ := PartitionSlabAnalytic(fp, fp, nil, cellSize)
+		_, cover, _ := PartitionSlabAnalytic(fp, fp, nil, nil, cellSize)
 		if cover == nil {
 			t.Fatal("nil cover target")
 		}

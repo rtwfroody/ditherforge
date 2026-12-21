@@ -84,20 +84,20 @@ func ColorRegions(coverTarget *Footprint, cellSize float32, contrastDeltaE float
 //
 // sample(x, y) returns the printed-surface colour at the slab plane.
 // contrastDeltaE is the ColorRegions cut threshold (standard CIE76 ΔE).
-func PartitionSlabAnalyticColor(fpCur, fpBelow, fpAbove *Footprint, cellSize float32, contrastDeltaE float64, sample func(x, y float32) ([3]uint8, bool)) ([]Cell, *Footprint, PartitionStats) {
+func PartitionSlabAnalyticColor(fpCur, fpBelow, fpAbove, ownSurface *Footprint, cellSize float32, contrastDeltaE float64, sample func(x, y float32) ([3]uint8, bool)) ([]Cell, *Footprint, PartitionStats) {
 	var stats PartitionStats
 	if fpCur == nil || len(fpCur.Loops) == 0 {
 		return nil, nil, stats
 	}
 	// Same shell algebra as PartitionSlabAnalytic (shared helper), so the
 	// no-cut fallback below stays byte-identical to the plain path.
-	innerCap, coverTarget := slabCoverRegions(fpCur, fpBelow, fpAbove, cellSize)
+	innerCap, coverTarget := slabCoverRegions(fpCur, fpBelow, fpAbove, ownSurface, cellSize)
 
 	regions := ColorRegions(coverTarget, cellSize, contrastDeltaE, sample)
 	if len(regions) == 0 {
 		// No colour boundary to honour — defer to the plain path so the
 		// no-cut case stays bit-identical to the pre-existing behaviour.
-		return PartitionSlabAnalytic(fpCur, fpBelow, fpAbove, cellSize)
+		return PartitionSlabAnalytic(fpCur, fpBelow, fpAbove, ownSurface, cellSize)
 	}
 
 	pxArea := (cellSize / 4) * (cellSize / 4)

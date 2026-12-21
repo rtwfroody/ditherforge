@@ -362,11 +362,14 @@ func concentricCapSeeds(fpCur, innerCap *Footprint, cellSize float32, ringSeedPt
 // Region algebra (all Clipper set ops on the slab footprints):
 //
 //	inner    = fpCur shrunk inward by cellSize.
-//	innerCap = inner minus the region covered by BOTH neighbours.
-//	           That leaves only cap surface — the model's top/bottom
-//	           or an interior horizontal feature. Pure wall slabs
-//	           have empty innerCap (the interior is hidden between
-//	           neighbours), so they produce no interior hex cells.
+//	innerCap = inner minus the region covered by BOTH neighbours,
+//	           plus inner ∩ ownSurface (the slab's own in-band surface
+//	           projection, never considered buried — see
+//	           slabCoverRegions). That leaves only cap surface — the
+//	           model's top/bottom, an interior horizontal feature, or a
+//	           thin in-slab air slot. Pure wall slabs have empty innerCap
+//	           (the interior is hidden between neighbours), so they
+//	           produce no interior hex cells.
 //	band     = fpCur minus inner — the cellSize-wide ring along every
 //	           footprint loop (outer AND hole). This is the lateral
 //	           (wall) surface; its width is exactly one cell, so the
@@ -402,7 +405,9 @@ func concentricCapSeeds(fpCur, innerCap *Footprint, cellSize float32, ringSeedPt
 // pinched by a concave footprint); each becomes its own cell. Empty
 // intersections are never emitted.
 //
-// Pass nil for either neighbour at the top/bottom of the model.
+// Pass nil for either neighbour at the top/bottom of the model, and nil
+// ownSurface for the neighbour-only buried test.
+
 // slabCoverRegions computes the surface-shell region algebra shared by
 // the plain and colour-aware partitioners. Both must derive the exposed
 // cap and the cell-tiling cover target identically, or the colour path
@@ -410,9 +415,25 @@ func concentricCapSeeds(fpCur, innerCap *Footprint, cellSize float32, ringSeedPt
 // byte-identical no-cut fallback — so this is the single source of truth.
 //
 //   - innerCap: interior surface left exposed where the neighbours' caps
-//     don't both cover it (empty for a pure-wall slab).
+//     don't both cover it (empty for a pure-wall slab), plus wherever the
+//     slab's OWN in-band surface projects.
 //   - coverTarget: the shell the cells tile = lateral band ∪ innerCap.
-func slabCoverRegions(fpCur, fpBelow, fpAbove *Footprint, cellSize float32) (innerCap, coverTarget *Footprint) {
+//
+// ownSurface is the XY projection of every piece of model surface lying
+// inside this slab's Z-band (the pipeline passes surfaceFps[i] ∪
+// interiorFps[i] ∪ wallStrips[i]: in-band sloped slices, wholly-in-band
+// near-horizontal triangles, and near-vertical walls widened to thin
+// strips by SlabWallStrips). It is never subtracted: "solid at both
+// neighbouring slabs" only proves the column is buried if no surface
+// exists between them. Surface that lies wholly inside one slab, more than
+// a cell inside the silhouette, under/over solid neighbours — a thin air
+// slot such as a bumper top under a hood plate, or the back wall of a
+// recess in the recess's top/bottom slab, whose XY line is exactly the
+// buried region's edge — is visible surface, and without this term it got
+// no enclosing cell, so the clip emitted nothing there and the export had
+// a hole. Invariant: coverTarget ⊇ inner ∩ ownSurface.
+// A nil ownSurface reproduces the neighbour-only behaviour exactly.
+func slabCoverRegions(fpCur, fpBelow, fpAbove, ownSurface *Footprint, cellSize float32) (innerCap, coverTarget *Footprint) {
 	inner := OffsetFootprint(fpCur, -cellSize)
 	neighborBoth := FootprintIntersect(fpBelow, fpAbove)
 	if noBuriedExclusion {
@@ -421,7 +442,14 @@ func slabCoverRegions(fpCur, fpBelow, fpAbove *Footprint, cellSize float32) (inn
 		// exclusion is eating visible surface.
 		neighborBoth = nil
 	}
-	innerCap = FootprintDifference(inner, neighborBoth)
+	// buried = neighborBoth − ownSurface, so innerCap = inner − buried =
+	// (inner − neighborBoth) ∪ (inner ∩ ownSurface): the same set as the
+	// two-term form, in one extra Clipper op instead of three.
+	buried := neighborBoth
+	if ownSurface != nil && len(ownSurface.Loops) > 0 && neighborBoth != nil && len(neighborBoth.Loops) > 0 {
+		buried = FootprintDifference(neighborBoth, ownSurface)
+	}
+	innerCap = FootprintDifference(inner, buried)
 	band := FootprintDifference(fpCur, inner)
 	coverTarget = FootprintUnion(band, innerCap)
 	return innerCap, coverTarget
@@ -431,7 +459,7 @@ func slabCoverRegions(fpCur, fpBelow, fpAbove *Footprint, cellSize float32) (inn
 // buried-interior subtraction. White-holes diagnostic; no-op when unset.
 var noBuriedExclusion = os.Getenv("DITHERFORGE_NO_BURIED") != ""
 
-func PartitionSlabAnalytic(fpCur, fpBelow, fpAbove *Footprint, cellSize float32) ([]Cell, *Footprint, PartitionStats) {
+func PartitionSlabAnalytic(fpCur, fpBelow, fpAbove, ownSurface *Footprint, cellSize float32) ([]Cell, *Footprint, PartitionStats) {
 	var stats PartitionStats
 	if fpCur == nil || len(fpCur.Loops) == 0 {
 		return nil, nil, stats
@@ -439,7 +467,7 @@ func PartitionSlabAnalytic(fpCur, fpBelow, fpAbove *Footprint, cellSize float32)
 	// innerCap and coverTarget (band ∪ cap). coverTarget is stored on the
 	// Slab so diagnostics can measure coverage against the region cells
 	// actually fill, not the full footprint.
-	innerCap, coverTarget := slabCoverRegions(fpCur, fpBelow, fpAbove, cellSize)
+	innerCap, coverTarget := slabCoverRegions(fpCur, fpBelow, fpAbove, ownSurface, cellSize)
 
 	// Pixels is a diagnostic only (run.go's partition histogram); the
 	// raster path counted real pixels at pxSize = cellSize/4, so report

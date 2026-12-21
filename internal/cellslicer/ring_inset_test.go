@@ -31,7 +31,7 @@ func TestRingSeedsInsetKeepsCellsLarge(t *testing.T) {
 	loop := circleLoop(20, 10) // cylinder cross-section: regular 20-gon, r=10mm
 	fp := ComputeFootprint([]Loop{loop}, []Loop{loop})
 
-	cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, cellSize)
+	cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, nil, cellSize)
 
 	px := (cellSize / 4) * (cellSize / 4) // one dither pixel
 	var sum, min float32
@@ -84,7 +84,7 @@ func TestRingSeedsInsetHandlesHoles(t *testing.T) {
 	hole := makeLoop(circleLoop(20, 6).Points, true) // r=6 hole at origin
 	fp := ComputeFootprint([]Loop{outer, hole}, []Loop{outer, hole})
 
-	cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, cellSize)
+	cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, nil, cellSize)
 
 	px := (cellSize / 4) * (cellSize / 4)
 	// Ring cells whose seed came from the hole sit in the annular band
@@ -148,7 +148,7 @@ func TestRingSeedsInsetReflexCornersStayInBand(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fp := ComputeFootprint(tc.loops, tc.loops)
 			inner := OffsetFootprint(fp, -cellSize)
-			cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, cellSize)
+			cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, nil, cellSize)
 
 			// No ring seed may cross the band into the hex (inner) region.
 			// Ring seeds sit on the cellSize/2 inset curve, so they stay a

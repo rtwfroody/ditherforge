@@ -27,7 +27,7 @@ func TestConcentricCapSeedsUniform(t *testing.T) {
 	fp := ComputeFootprint([]Loop{loop}, []Loop{loop})
 
 	// fpAbove nil ⇒ open top ⇒ innerCap = inner = full interior.
-	cells, _, stats := PartitionSlabAnalytic(fp, fp, nil, cs)
+	cells, _, stats := PartitionSlabAnalytic(fp, fp, nil, nil, cs)
 	if stats.RawHex == 0 {
 		t.Fatal("no cap seeds produced for a flat disk cap")
 	}

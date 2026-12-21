@@ -108,7 +108,7 @@ func TestFootprintLoopClipMatchesWholeFootprint(t *testing.T) {
 		prev := disableFootprintLoopIndex
 		disableFootprintLoopIndex = disable
 		defer func() { disableFootprintLoopIndex = prev }()
-		cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, cellSize)
+		cells, _, _ := PartitionSlabAnalytic(fp, nil, nil, nil, cellSize)
 		return cells
 	}
 

@@ -1014,6 +1014,10 @@ func hashVoxelizeSettings(c *StageCache, h hash.Hash64, opts Options) {
 	// from the always-honor-texture-alpha sampler hold different colors and
 	// dropped/kept cells, so they must rebuild.
 	writeString(h, "alphamode-v1")
+	// Cache salt: "own-surface-cap-v1" = the buried-interior test no longer
+	// drops a slab's own in-band surface (slabCoverRegions ownSurface), so
+	// thin in-slab air slots between solid neighbours now get cells.
+	writeString(h, "own-surface-cap-v1")
 	writeFloat32(h, opts.Brightness)
 	writeFloat32(h, opts.Contrast)
 	writeFloat32(h, opts.Saturation)

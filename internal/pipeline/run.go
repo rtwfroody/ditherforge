@@ -1984,6 +1984,13 @@ func (r *pipelineRun) sliceSampleHalf(
 	if sfpErr != nil {
 		return halfVoxels{}, sfpErr
 	}
+	// Near-vertical in-band surface as thin strips: SlabSurfaceFootprints
+	// drops it (zero-area projection), but it is still surface the cells
+	// must enclose. Feeds only the own-surface term of the buried test.
+	wallStrips, wsErr := cellslicer.SlabWallStrips(r.ctx, geom, planes, cellslicer.WallStripHalfWidthMM)
+	if wsErr != nil {
+		return halfVoxels{}, wsErr
+	}
 	if err := r.checkCancel(); err != nil {
 		return halfVoxels{}, err
 	}
@@ -2012,6 +2019,7 @@ func (r *pipelineRun) sliceSampleHalf(
 	}
 	footprints := make([]*cellslicer.Footprint, nSlabs)
 	capFps := make([]*cellslicer.Footprint, nSlabs)
+	ownSurfaceFootprints := make([]*cellslicer.Footprint, nSlabs)
 	var fpDone atomic.Int64
 	fpErr := runParallel(r.ctx, nWorkers, nSlabs, nil, func(i int, _ any) {
 		defer func() { progFp(int(fpDone.Add(1)), nSlabs) }()
@@ -2028,9 +2036,29 @@ func (r *pipelineRun) sliceSampleHalf(
 		// covFp = capFp ∪ in-band surface projection. Stored as the slab
 		// Footprint and used for all coverage/tiling (band, seeds, clip).
 		footprints[i] = capFp
-		if surfaceFps != nil && i < len(surfaceFps) && surfaceFps[i] != nil {
-			footprints[i] = cellslicer.FootprintUnion(capFp, surfaceFps[i])
+		var sfp *cellslicer.Footprint
+		if surfaceFps != nil && i < len(surfaceFps) {
+			sfp = surfaceFps[i]
 		}
+		if sfp != nil {
+			footprints[i] = cellslicer.FootprintUnion(capFp, sfp)
+		}
+		// Own in-band surface (see the partition call below): sloped
+		// slices ∪ wholly-in-band horizontals ∪ near-vertical wall strips.
+		// nil when the slab has none, which keeps the neighbour-only
+		// buried test.
+		var own *cellslicer.Footprint
+		for _, parts := range [][]*cellslicer.Footprint{surfaceFps, interiorFps, wallStrips} {
+			if i >= len(parts) || parts[i] == nil {
+				continue
+			}
+			if own == nil {
+				own = parts[i]
+			} else {
+				own = cellslicer.FootprintUnion(own, parts[i])
+			}
+		}
+		ownSurfaceFootprints[i] = own
 	})
 	if fpErr != nil {
 		return halfVoxels{}, fpErr
@@ -2096,6 +2124,14 @@ func (r *pipelineRun) sliceSampleHalf(
 			fpAbove = capFps[i+1]
 		}
 		cs := cellSizeForSlab(i)
+		// ownSurface = every piece of surface inside this slab's band:
+		// surfaceFps holds the in-band slices of sloped and plane-crossing
+		// triangles, interiorFps the wholly-in-band near-horizontal ones
+		// (SlabSurfaceFootprints skips exactly those), wallStrips the
+		// near-vertical slices SlabSurfaceFootprints drops as slivers.
+		// The partitioner never treats it as buried, so a thin air slot or
+		// recess between solid neighbour slabs still gets cells.
+		ownSurface := ownSurfaceFootprints[i]
 		var cells []cellslicer.Cell
 		var coverTarget *cellslicer.Footprint
 		var stats cellslicer.PartitionStats
@@ -2113,9 +2149,9 @@ func (r *pipelineRun) sliceSampleHalf(
 					colorModel, spatial, 0, decals, stickerModel, stickerSI, bufs.sticker,
 					override, colorXform, buf, geom, geomSI, bufs.geom, colorBVH, colorCorrect)
 			}
-			cells, coverTarget, stats = cellslicer.PartitionSlabAnalyticColor(footprints[i], fpBelow, fpAbove, cs, r.opts.ColorRegionContrast, sample)
+			cells, coverTarget, stats = cellslicer.PartitionSlabAnalyticColor(footprints[i], fpBelow, fpAbove, ownSurface, cs, r.opts.ColorRegionContrast, sample)
 		} else {
-			cells, coverTarget, stats = cellslicer.PartitionSlabAnalytic(footprints[i], fpBelow, fpAbove, cs)
+			cells, coverTarget, stats = cellslicer.PartitionSlabAnalytic(footprints[i], fpBelow, fpAbove, ownSurface, cs)
 		}
 		perSlabStats[i] = stats
 		if debugCover {
