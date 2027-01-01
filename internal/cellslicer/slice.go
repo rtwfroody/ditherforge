@@ -17,6 +17,11 @@ import (
 // work, so cancellation lands fast without measurable per-face cost.
 const cancelCheckFaceStride = 1 << 16
 
+// planeOffsetUM is how far, in microns, slab boundary planes sit from the
+// whole-micron vertex grid. A quarter keeps clear of both whole microns
+// (vertices) and half microns (where Quantize rounds either way).
+const planeOffsetUM = 0.25
+
 // SlabBoundaryPlanes returns boundary planes for uniform layerH slabs
 // covering [zMin, zMax]. Equivalent to SlabBoundaryPlanesFirst with the
 // first slab the same height as the rest; kept for the prototype/tests
@@ -42,14 +47,15 @@ func SlabBoundaryPlanes(zMin, zMax, layerH float32) []float32 {
 // the first slab to firstLayerH shifts every upper seam onto a print-layer
 // boundary, moving the slice planes to safe slab interiors.
 //
-// A tiny per-plane offset shifts each plane off the integer slab grid so
-// on-plane vertices don't fall exactly on ditherforge's own slicing plane.
-// Plane 0 is pulled BELOW zMin by a small epsilon so the model's
-// bottommost triangles (which sit exactly at z=zMin after loader
-// normalization) are unambiguously inside slab 0. Without this, a
-// flat-bottomed model (e.g. cube) loses its entire bottom face: every
-// other plane has a positive nudge, so slab 0's ZBot would be > zMin and
-// the bottom triangles' zMax (= zMin) falls outside every slab's range.
+// Every plane is planeOffsetUM away from a whole micron. Model vertices are
+// snapped to whole microns (see Snap), so the offset keeps each cut clear
+// of them: Manifold can lose nearly flat surface that lies within a few
+// nanometres of a cut, and a flat top at a layer height lands in the slab
+// below it. The offset is the same for every plane, so the slabs don't
+// drift from the print layers.
+//
+// The outer planes lie strictly outside [zMin, zMax], so the model's
+// bottommost and topmost triangles are inside a slab.
 func SlabBoundaryPlanesFirst(zMin, zMax, firstLayerH, layerH float32) []float32 {
 	if layerH <= 0 {
 		layerH = 0.2
@@ -67,17 +73,25 @@ func SlabBoundaryPlanesFirst(zMin, zMax, firstLayerH, layerH float32) []float32 
 	}
 	nSlabs := 1 + nUpper
 	planes := make([]float32, nSlabs+1)
-	for i := 0; i <= nSlabs; i++ {
-		// Height of boundary i above zMin: 0, firstLayerH,
-		// firstLayerH+layerH, … computed with a single multiply (no
-		// repeated-addition drift across hundreds of slabs).
-		var hgt float32
-		if i >= 1 {
-			hgt = firstLayerH + float32(i-1)*layerH
-		}
-		planes[i] = zMin + hgt + float32((i+1)*53)*1e-6
+	// In float64 microns, with a single multiply per plane (no
+	// repeated-addition drift across hundreds of slabs).
+	zMinUM, zMaxUM := float64(zMin)*clipperScale, float64(zMax)*clipperScale
+	for i := 1; i <= nSlabs; i++ {
+		hgt := (float64(firstLayerH) + float64(i-1)*float64(layerH)) * clipperScale
+		planes[i] = float32((math.Round(zMinUM+hgt) + planeOffsetUM) * invClipperScale)
 	}
-	planes[0] = zMin - 53e-6
+	bot := math.Ceil(zMinUM) - planeOffsetUM
+	if bot >= zMinUM {
+		bot--
+	}
+	planes[0] = float32(bot * invClipperScale)
+	if planes[nSlabs] <= zMax {
+		top := math.Floor(zMaxUM) + planeOffsetUM
+		if top <= zMaxUM {
+			top++
+		}
+		planes[nSlabs] = float32(top * invClipperScale)
+	}
 	return planes
 }
 

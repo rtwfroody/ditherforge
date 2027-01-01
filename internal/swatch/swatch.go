@@ -139,7 +139,7 @@ func (plan Plan) blockIsB(i, j, section int) bool {
 // slab-tall rows: [0, layer0Z, layer0Z+upperZ, …], with the final boundary
 // clamped to PlateHeightMM (so the top row may be shorter than upperZ). This
 // mirrors cellslicer.SlabBoundaryPlanesFirst(0, PlateHeightMM, layer0Z, upperZ)
-// up to the sub-µm per-plane nudges, which are negligible at ~0.2mm rows.
+// up to the sub-µm plane offset, which is negligible at ~0.2mm rows.
 func slabRowEdges(layer0Z, upperZ float64) []float64 {
 	if layer0Z <= 0 {
 		layer0Z = upperZ

@@ -1019,6 +1019,10 @@ func hashVoxelizeSettings(c *StageCache, h hash.Hash64, opts Options) {
 	// drops a slab's own in-band surface (slabCoverRegions ownSurface), so
 	// thin in-slab air slots between solid neighbours now get cells.
 	writeString(h, "own-surface-cap-v1")
+	// Cache salt: "plane-offset-v1" = slab planes sit a fixed quarter micron
+	// off the vertex grid (cellslicer.planeOffsetUM), which the layer heights
+	// hashed below don't capture.
+	writeString(h, "plane-offset-v1")
 	writeFloat32(h, opts.Brightness)
 	writeFloat32(h, opts.Contrast)
 	writeFloat32(h, opts.Saturation)

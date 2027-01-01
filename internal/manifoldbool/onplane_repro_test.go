@@ -218,7 +218,11 @@ func TestStraddlingTopAreaConservation(t *testing.T) {
 	t.Logf("tent top: lo=%.0fµm hi=%.0fµm, original up-area=%.5f mm² (≈%.1f expected), srcID=%d",
 		lo*1000, hi*1000, origTop, float32(w*w), srcID)
 
-	planesUM := []float64{4041.5, 4042.0, 4042.35, 4042.5, 4042.65, 4043.0, 4043.5}
+	// Vertices are on whole microns and cellslicer.SlabBoundaryPlanesFirst
+	// keeps every cut a quarter micron away from those, so no cut here is
+	// closer than that. Manifold 3.5.5 does lose surface at 4043.0, which is
+	// 0.2 nm below the float32 corners.
+	planesUM := []float64{4041.5, 4041.75, 4042.25, 4042.35, 4042.5, 4042.65, 4042.75, 4043.25, 4043.5}
 	t.Logf("%-10s | %-9s %-9s %-9s | %s", "plane_µm", "above_up", "below_up", "sum_up", "loss_µm²")
 	for _, pUM := range planesUM {
 		zPlane := pUM / 1000.0
