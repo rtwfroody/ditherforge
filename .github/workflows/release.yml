@@ -97,7 +97,9 @@ jobs:
           # cgo still compiles and links with C:\mingw64.
           # GMP_STATICLIB makes gmp.h and mpfr.h declare the static libraries
           # linked below instead of the DLLs.
-          C:/msys64/usr/bin/pacman -S --noconfirm mingw-w64-ucrt-x86_64-cgal mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-mpfr
+          # -y refreshes the package list, which is otherwise as old as the runner
+          # image: mpfr 4.2.2-4 has a static library that needs the GMP DLL.
+          C:/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-ucrt-x86_64-cgal mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-mpfr
           echo "CGO_CXXFLAGS=-O3 -DNDEBUG -DGMP_STATICLIB -std=c++17 -Wa,-mbig-obj -IC:/msys64/ucrt64/include" >> "$GITHUB_ENV"
           echo "CGO_LDFLAGS=-static C:/msys64/ucrt64/lib/libmpfr.a C:/msys64/ucrt64/lib/libgmp.a" >> "$GITHUB_ENV"
 
