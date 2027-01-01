@@ -369,9 +369,7 @@
 
   // There is no toast/status channel in this viewer, and the backend rejects the
   // same pin sets with an equivalent message when the run starts, so the console
-  // is where an unsolvable warp surfaces. Previously these failures were silent:
-  // the preview quietly dropped the warp while the run died with a raw
-  // "singular matrix".
+  // is where an unsolvable warp surfaces.
   function warnWarp(msg: string) {
     if (msg === lastWarpWarning) return;
     lastWarpWarning = msg;
@@ -379,8 +377,9 @@
   }
 
   function solveAndUpdateWarpUniforms(pins: WarpPin[]) {
-    // Keep the original pin indices so warnings match the numbering the user
-    // (and the backend error) sees.
+    // Keep the original pin indices so warnings match the pin list the user
+    // sees. The backend numbers only the well-formed pins, so its error can
+    // differ when a malformed pin comes first.
     const validIndices = pins
       .map((_, i) => i)
       .filter(i =>

@@ -88,8 +88,10 @@ Use **Size (mm)** to scale the model so its largest extent matches the given
 value. For example, set `100` to make the model 100 mm wide (or tall, whichever
 is larger).
 
-Use **Scale** mode for a relative multiplier instead. Toggle between Size and
-Scale using the radio buttons above the input field.
+Use **Scale** for a multiplier of the model's native size instead. The two
+fields sit side by side: edit either one and the other updates to match. The one
+you edited last is kept when you load a different model; press Enter in the muted
+field to keep that one instead.
 
 ## How to Set Up Your Printer
 

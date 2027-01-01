@@ -15,8 +15,8 @@ import (
 // TestStageKeyConcurrentMemoIsolation runs stage-key derivation for two
 // different inputs from many goroutines at once. It is a -race test first
 // (the memoized key inputs — inputContentHash, inventoryContents, the
-// MaterialX sampler and its warn dedup — used to be written with no
-// mutex), but it also pins the correctness consequence: a torn memo
+// MaterialX sampler and its warn dedup — are shared and guarded by
+// memoMu), but it also pins the correctness consequence: a torn memo
 // update publishes a path from one file with the content digest of
 // another, which keys blobs against the wrong model.
 //
@@ -109,12 +109,12 @@ func TestStageKeyConcurrentMemoIsolation(t *testing.T) {
 // TestLoadAfterHookLeavesEncoderSnapshotPristine covers the other half of
 // the same hazard: on a cache miss the driver hands the live stage output
 // to cache.set, whose encoder goroutine walks it while the After hook
-// runs. afterLoad used to recolor ColorModel.FaceBaseColor in place, which
-// is both a data race (this test is meant to be run with -race) and a
+// runs. Recoloring ColorModel.FaceBaseColor in place there would be both a
+// data race (this test is meant to be run with -race) and a
 // nondeterministic blob — part pre-bake, part post-bake colors, depending
 // on how far the encoder had got.
 //
-// Post-fix, applyBaseColor bakes copy-on-write, so:
+// applyBaseColor bakes copy-on-write, so:
 //   - the caller sees the override applied,
 //   - the blob holds the PRE-override colors, which is what its readers
 //     (celldiag, the debug previews, the next session's warm load) assume

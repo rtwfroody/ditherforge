@@ -13,7 +13,7 @@ import (
 // remnant after switching back to solid" bug.
 //
 // A StageLoad disk blob can carry a ColorModel whose FaceBaseColor was baked
-// by a MaterialX override. applyBaseColor now bakes copy-on-write, so blobs
+// by a MaterialX override. applyBaseColor bakes copy-on-write, so blobs
 // this build writes are pristine — but blobs written by older builds (which
 // mutated the object in place while cache.set was encoding it) are still out
 // there in users' caches. The appliedBaseColor* fields that would say "this is
@@ -22,9 +22,9 @@ import (
 //
 // On the next run with no base-color override (the user switched back to
 // "solid"), applyBaseColor must NOT trust those markers — it has to restore
-// FaceBaseColor from the pristine parse cache. Before the fix it took the
-// "already pristine" early-out and left the baked colors in place, so the
-// input preview still showed a blocky remnant of the texture.
+// FaceBaseColor from the pristine parse cache. Taking the "already pristine"
+// early-out instead would leave the baked colors in place, and the input
+// preview would show a blocky remnant of the texture.
 func TestApplyBaseColorClearsRemnantAfterDiskHit(t *testing.T) {
 	c := NewStageCache()
 	d, err := diskcache.Open(t.TempDir())
@@ -98,7 +98,7 @@ func TestApplyBaseColorClearsRemnantAfterDiskHit(t *testing.T) {
 // cost/size/recency: parse blobs are large but cheap to recompute, so they are
 // prime eviction victims — the load blob can easily outlive its parse blob.
 //
-// Post-fix, applyBaseColor must instead recompute the parse output on demand
+// applyBaseColor must recompute the parse output on demand
 // (and re-store it to disk) and succeed.
 func TestApplyBaseColorReparsesWhenParseBlobEvicted(t *testing.T) {
 	c := NewStageCache()

@@ -170,9 +170,10 @@ type StageCache struct {
 	// torn update (inputHashPath advanced while inputHash still holds the
 	// previous digest) would key blobs against the wrong file.
 	//
-	// Held only across one memo's check-recompute-store — the recompute
-	// is a stat plus a read of a small file — and never across a blob
-	// encode/decode. None of the memoized helpers calls another, so one
+	// Held only across one memo's check-recompute-store, never across a
+	// blob encode/decode. The recompute can take a while on a changed
+	// file: it hashes the whole input model, or parses and decodes a whole
+	// MaterialX package. None of the memoized helpers calls another, so one
 	// non-reentrant mutex covers them all.
 	memoMu sync.Mutex
 

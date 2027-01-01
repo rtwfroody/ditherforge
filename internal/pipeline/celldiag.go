@@ -141,8 +141,17 @@ func CellDiagnosticsAt(cache *StageCache, opts Options, pick [3]float32) (*CellD
 		info.StoredAlpha = sample.Alpha
 	}
 
-	// Rebuild the sampling inputs exactly as the Voxelize stage does.
+	// Rebuild the sampling inputs exactly as the Voxelize stage does. The
+	// cached load blob holds the pre-override colors, so a solid base color
+	// has to be re-applied here. A MaterialX override is sampled per cell
+	// below, which makes its (slow) preview atlas bake unnecessary.
 	r := &pipelineRun{ctx: context.Background(), cache: cache, opts: opts, tracker: progress.NullTracker{}}
+	if opts.BaseColorMaterialX == "" {
+		var err error
+		if lo, err = applyBaseColor(r.ctx, cache, lo, opts, r.tracker, r.Parse); err != nil {
+			return nil, fmt.Errorf("applying base color: %w", err)
+		}
+	}
 	colorModel := lo.ColorModel
 	colorBVH, faceVis, err := computeFaceVisibility(r.ctx, colorModel, func(int, int) {})
 	if err != nil {

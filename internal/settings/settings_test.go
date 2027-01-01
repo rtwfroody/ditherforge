@@ -458,3 +458,31 @@ func TestParseF32(t *testing.T) {
 		}
 	}
 }
+
+// TestToOptionsRejectsBadSize: a zero, negative or non-finite size or scale
+// would collapse, mirror or blow up the model, so it must be an error.
+func TestToOptionsRejectsBadSize(t *testing.T) {
+	cases := []struct {
+		mode, value string
+		wantErr     bool
+	}{
+		{"size", "0", true},
+		{"size", "-5", true},
+		{"size", "NaN", true},
+		{"size", "Inf", true},
+		{"size", "0.5", false},
+		{"size", "", false}, // native size
+		{"scale", "-1", true},
+		{"scale", "Inf", true},
+		{"scale", "2", false},
+		{"scale", "", false}, // native size
+	}
+	for _, c := range cases {
+		s := Default()
+		s.InventoryCollection = ""
+		s.SizeMode, s.SizeValue, s.ScaleValue = c.mode, c.value, c.value
+		if _, err := ToOptions(s, nil); (err != nil) != c.wantErr {
+			t.Errorf("ToOptions(%s=%q) error = %v, want error %v", c.mode, c.value, err, c.wantErr)
+		}
+	}
+}

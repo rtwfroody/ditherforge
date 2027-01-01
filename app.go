@@ -298,7 +298,7 @@ func (a *App) ResolveColor(input string) (*ColorEntry, error) {
 }
 
 // tdOrDefault treats a zero/unset TD (e.g. from an older client that never
-// sent the field) as the opaque default rather than literal zero.
+// sent the field), or an invalid negative one, as the opaque default.
 func tdOrDefault(td float32) float32 {
 	if td <= 0 {
 		return palette.DefaultTD

@@ -1372,8 +1372,8 @@ func applyBaseColorOverride(model *loader.LoadedModel, hexColor string) {
 // Copy-on-write, NOT in-place. lo is whatever the Load stage handed the
 // driver, and on a cache miss that same pointer is already queued with
 // cache.set — its encoder goroutine walks ColorModel.FaceBaseColor on a
-// background goroutine. Recoloring those elements in place was both a data
-// race and a source of nondeterministic blobs (part pre-bake, part post-bake
+// background goroutine. Recoloring those elements in place would race with the
+// encoder and make the blob nondeterministic (part pre-bake, part post-bake
 // colors, depending on how far the encoder had got). So the bake goes into a
 // fresh loadOutput + ColorModel header + FaceBaseColor slice, leaving the
 // encoder's view frozen at the pre-override state; the driver (runAfter)
@@ -1537,9 +1537,8 @@ func bakeMaterialXBaseColor(model *loader.LoadedModel, override voxel.BaseColorO
 
 // warnUnavailableInventory surfaces an inventory collection that the settings
 // named but this machine doesn't have (see Options.InventoryUnavailable): the
-// palette stage then runs on the locked colors alone. The CLI prints the same
-// notice at settings-load time; this is what reaches the GUI. Silent when
-// another inventory source took over, since then nothing is degraded.
+// palette stage then runs on the locked colors alone. Silent when another
+// inventory source took over, since then nothing is degraded.
 func warnUnavailableInventory(tracker progress.Tracker, opts Options) {
 	if !opts.InventoryUnavailable || opts.InventoryFile != "" || len(opts.InventoryColors) > 0 {
 		return
@@ -1605,7 +1604,8 @@ func buildPaletteConfig(opts Options) (voxel.PaletteConfig, error) {
 		// Leave the inventory empty: the built-in default set below would
 		// fill the free slots with filaments the user doesn't own, which is
 		// indistinguishable from a healthy run in the exported 3MF. The
-		// pipeline consumer (runPalette) drops the unfillable slots and warns.
+		// pipeline consumer (runPalette) drops the unfillable slots;
+		// warnUnavailableInventory tells the user.
 		pcfg.Inventory = nil
 	default:
 		// Default: select from built-in color set.

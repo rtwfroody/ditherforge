@@ -936,8 +936,9 @@ func (r *pipelineRun) runParse() (any, error) {
 
 // afterLoad is StageLoad's After hook: it reapplies the base-color
 // override on top of the (possibly cached) load output on EVERY
-// resolve. Cheap and idempotent. On a fresh disk hit
-// (lo.appliedBaseColor=="") this skips the parse cache lookup.
+// resolve. Idempotent, and cheap when nothing changed. A load output
+// decoded from disk needs the parse output to restore pristine colors;
+// one built by this run and never overridden does not.
 //
 // r.Parse is threaded in so applyBaseColor can recompute the pristine
 // parse output if the disk sweep evicted its blob (a re-entrant resolve
@@ -1027,9 +1028,9 @@ func (r *pipelineRun) runLoad() (any, error) {
 	stage := progress.BeginStage(r.tracker, label, false, 0)
 	defer stage.Done()
 
-	// Own editable copy: afterLoad/applyBaseColor bakes overrides into
-	// ColorModel.FaceBaseColor in place, and StagePreload's cached model
-	// must stay pristine (it feeds the immediate bare input preview).
+	// Own editable copy: this stage edits the geometry, and StagePreload's
+	// cached model must stay pristine (it feeds the immediate bare input
+	// preview).
 	model := loader.CloneForEdit(pl.Model)
 
 	if err := r.checkCancel(); err != nil {

@@ -227,7 +227,7 @@ func runSearchOnCells(ctx context.Context, opts Options, cfg PaletteSearchConfig
 	// exhaustive candidate enumeration.
 	filtered := excludeLocked(pcfg.Inventory, pcfg.Locked)
 	if len(filtered) == 0 {
-		return nil, fmt.Errorf("palettesearch: inventory has no colors left after excluding locked colors")
+		return nil, errNoSearchInventory(opts)
 	}
 	eligible := dedupSortInventory(filtered)
 	if len(eligible) < freeSlots {
@@ -529,7 +529,7 @@ func RunRegretLookup(ctx context.Context, cache *StageCache, opts Options, cfg P
 	}
 	filtered := excludeLocked(pcfg.Inventory, pcfg.Locked)
 	if len(filtered) == 0 {
-		return nil, fmt.Errorf("palettesearch: inventory has no colors left after excluding locked colors")
+		return nil, errNoSearchInventory(opts)
 	}
 
 	// Silence the fast scorer's internal dither/scoring chatter, exactly as the
@@ -971,6 +971,15 @@ func indexOfSigma(sigmas []float64, want float64) int {
 	return -1
 }
 
+// errNoSearchInventory explains why there is no inventory color to search: the
+// named collection is missing, or every color in it is already locked.
+func errNoSearchInventory(opts Options) error {
+	if opts.InventoryUnavailable {
+		return fmt.Errorf("palettesearch: inventory collection %q not found", opts.InventoryCollection)
+	}
+	return fmt.Errorf("palettesearch: inventory has no colors left after excluding locked colors")
+}
+
 // excludeLocked returns inv entries whose color matches no locked color
 // (mirror of voxel.filterInventory, which is unexported).
 func excludeLocked(inv, locked []palette.InventoryEntry) []palette.InventoryEntry {
@@ -1252,7 +1261,7 @@ func RunExplainSubsets(ctx context.Context, cache *StageCache, opts Options, cfg
 	}
 	filtered := excludeLocked(pcfg.Inventory, pcfg.Locked)
 	if len(filtered) == 0 {
-		return nil, fmt.Errorf("palettesearch: inventory has no colors left after excluding locked colors")
+		return nil, errNoSearchInventory(opts)
 	}
 
 	defer plog.SetEnabled(plog.SetEnabled(false))

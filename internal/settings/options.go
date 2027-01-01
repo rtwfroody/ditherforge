@@ -1,6 +1,8 @@
 package settings
 
 import (
+	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -64,14 +66,21 @@ func ToOptions(s Settings, mgr *collection.Manager) (pipeline.Options, error) {
 	}
 
 	// Size / scale. sizeMode "scale" uses ScaleValue as a multiplier;
-	// "size" uses SizeValue as the target max-extent in mm.
+	// "size" uses SizeValue as the target max-extent in mm. Values that
+	// would collapse, mirror or blow up the model are errors.
 	opts.Scale = 1.0
 	if s.SizeMode == "scale" {
 		if v, err := strconv.ParseFloat(strings.TrimSpace(s.ScaleValue), 32); err == nil && v != 0 {
+			if !positiveFinite(v) {
+				return opts, fmt.Errorf("scale must be a positive number, got %q", s.ScaleValue)
+			}
 			opts.Scale = float32(v)
 		}
 	} else if s.SizeMode == "size" && strings.TrimSpace(s.SizeValue) != "" {
 		if v, err := strconv.ParseFloat(strings.TrimSpace(s.SizeValue), 32); err == nil {
+			if !positiveFinite(v) {
+				return opts, fmt.Errorf("size must be a positive number of millimeters, got %q", s.SizeValue)
+			}
 			sz := float32(v)
 			opts.Size = &sz
 		}
@@ -187,6 +196,10 @@ func parseF32(s string, def float32) float32 {
 		return float32(v)
 	}
 	return def
+}
+
+func positiveFinite(v float64) bool {
+	return v > 0 && !math.IsInf(v, 1)
 }
 
 // tdOr passes a positive td through and normalizes everything else (unset,

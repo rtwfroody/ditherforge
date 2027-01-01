@@ -213,11 +213,14 @@ func (m *Manager) Import(path string) (Collection, error) {
 	}
 	dest := filepath.Join(m.dir, base+".txt")
 
-	// Avoid overwriting existing files.
-	if _, err := os.Stat(dest); err == nil {
+	// Avoid overwriting existing files, and avoid built-in names: Get/List
+	// would return the built-in instead of the imported colors.
+	_, statErr := os.Stat(dest)
+	if statErr == nil || m.isBuiltinName(base) {
 		for i := 2; ; i++ {
-			dest = filepath.Join(m.dir, fmt.Sprintf("%s_%d.txt", base, i))
-			if _, err := os.Stat(dest); os.IsNotExist(err) {
+			name := fmt.Sprintf("%s_%d", base, i)
+			dest = filepath.Join(m.dir, name+".txt")
+			if _, err := os.Stat(dest); os.IsNotExist(err) && !m.isBuiltinName(name) {
 				break
 			}
 		}

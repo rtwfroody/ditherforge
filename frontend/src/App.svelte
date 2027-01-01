@@ -502,6 +502,7 @@
   let collectionDialogOpen = $state(false);
   let newCollectionDialogOpen = $state(false);
   let newCollectionName = $state('');
+  let newCollectionError = $state('');
   let deleteCollectionDialogOpen = $state(false);
 
   // Settings file state.
@@ -1151,7 +1152,7 @@
 
   function scheduleProcess(delay = 300) {
     clearTimeout(processTimer);
-    if (!inputFile) return;
+    if (!inputFile || !sizeFieldValid) return;
     if (delay > 0) {
       processTimer = window.setTimeout(() => runPipeline(), delay);
     } else {
@@ -1308,6 +1309,31 @@
       scaleValue = derivedScaleText;
     }
     sizeMode = mode;
+  }
+
+  // v is string state, but a number input writes back a number, or null when
+  // it is empty.
+  function isPositiveNumber(v: string | number | null): boolean {
+    const n = parseFloat(String(v));
+    return isFinite(n) && n > 0;
+  }
+
+  // False while the authoritative field is empty or mid-edit ("0" on the way
+  // to "0.5"); nothing is processed until it holds a usable value.
+  const sizeFieldValid = $derived(isPositiveNumber(sizeMode === 'size' ? sizeValue : scaleValue));
+
+  // Size/Scale state when one of the two fields got focus. Leaving the field
+  // without a usable value restores it, so clearing a field never discards the
+  // size in effect.
+  let sizeBeforeEdit: { sizeMode: SizeMode; sizeValue: string; scaleValue: string } | null = null;
+  function beginSizeEdit() {
+    sizeBeforeEdit = { sizeMode, sizeValue, scaleValue };
+  }
+  function endSizeEdit() {
+    if (!sizeFieldValid && sizeBeforeEdit) {
+      ({ sizeMode, sizeValue, scaleValue } = sizeBeforeEdit);
+    }
+    sizeBeforeEdit = null;
   }
 
   // Collapsed-header state summaries. Each is a muted one-liner shown to the
@@ -1724,10 +1750,16 @@
   function vColorSlots(raw: unknown, def: any): ColorSlot[] {
     if (Array.isArray(raw)) {
       return raw.map((c: any) => c && typeof c === 'object'
-        ? { hex: pickString(c.hex, ''), label: pickString(c.label, ''), collection: pickString(c.collection, ''), td: pickNumber(c.td, 1) }
+        ? { hex: pickString(c.hex, ''), label: pickString(c.label, ''), collection: pickString(c.collection, ''), td: pickNumber(c.td, 0) }
         : null);
     }
     return structuredClone(def);
+  }
+  // Size/scale text: anything that isn't a positive number would leave the
+  // field unusable and block auto-processing, so it falls back to the default.
+  function vPositiveText(raw: unknown, def: string): string {
+    const s = pickString(raw, def);
+    return isPositiveNumber(s) ? s : def;
   }
   function vWarpPins(raw: unknown, def: any): WarpPinUI[] {
     if (Array.isArray(raw)) {
@@ -1781,8 +1813,8 @@
     { key: 'inputFile',                       validate: pickString,                                        apply: (v) => { inputFile = v; } },
     { key: 'objectIndex',                     validate: pickNumber,                                        apply: (v) => { objectIndex = v; } },
     { key: 'sizeMode',                        validate: (v, d) => pickEnum(v, SIZE_MODE_VALUES, d),        apply: (v) => { sizeMode = v; } },
-    { key: 'sizeValue',                       validate: pickString,                                        apply: (v) => { sizeValue = v; } },
-    { key: 'scaleValue',                      validate: pickString,                                        apply: (v) => { scaleValue = v; } },
+    { key: 'sizeValue',                       validate: vPositiveText,                                     apply: (v) => { sizeValue = v; } },
+    { key: 'scaleValue',                      validate: vPositiveText,                                     apply: (v) => { scaleValue = v; } },
     { key: 'printer',                         validate: pickString,                                        apply: (v) => { printerId = v; } },
     { key: 'nozzleDiameter',                  validate: pickString,                                        apply: (v) => { nozzleDiameter = v; } },
     { key: 'layerHeight',                     validate: pickString,                                        apply: (v) => { layerHeight = v; } },
@@ -2060,7 +2092,8 @@
         openCollection(name);
       }
     } catch (err) {
-      console.error('Failed to import collection:', err);
+      statusMessage = `Could not import collection: ${err}`;
+      statusType = 'error';
     }
   }
 
@@ -2097,7 +2130,7 @@
       await collectionStore.refresh();
       openCollection(newCollectionName.trim());
     } catch (err) {
-      console.error('Failed to create collection:', err);
+      newCollectionError = String(err);
     }
   }
 
@@ -2263,7 +2296,7 @@
         {#if collectionStore.collections.length > 0}
           <Menubar.Separator />
         {/if}
-        <Menubar.Item onSelect={() => { newCollectionName = ''; newCollectionDialogOpen = true; }}>New...</Menubar.Item>
+        <Menubar.Item onSelect={() => { newCollectionName = ''; newCollectionError = ''; newCollectionDialogOpen = true; }}>New...</Menubar.Item>
         <Menubar.Item onSelect={handleImportCollection}>Import...</Menubar.Item>
       </Menubar.Content>
     </Menubar.Menu>
@@ -2389,6 +2422,8 @@
                     () => (sizeMode === 'size' ? sizeValue : derivedSizeText),
                     (v) => { sizeValue = v; sizeMode = 'size'; }
                   }
+                  onfocus={beginSizeEdit}
+                  onblur={endSizeEdit}
                   onkeydown={(e: KeyboardEvent) => pinSizeField('size', e)}
                 />
               </div>
@@ -2404,6 +2439,8 @@
                     () => (sizeMode === 'scale' ? scaleValue : derivedScaleText),
                     (v) => { scaleValue = v; sizeMode = 'scale'; }
                   }
+                  onfocus={beginSizeEdit}
+                  onblur={endSizeEdit}
                   onkeydown={(e: KeyboardEvent) => pinSizeField('scale', e)}
                 />
               </div>
@@ -3358,8 +3395,12 @@
       <Input
         bind:value={newCollectionName}
         placeholder="Collection name"
+        oninput={() => { newCollectionError = ''; }}
         onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') handleCreateCollection(); }}
       />
+      {#if newCollectionError}
+        <p class="mt-2 text-xs text-destructive">{newCollectionError}</p>
+      {/if}
     </div>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>

@@ -86,16 +86,14 @@ func main() {
 	// so a given settings file produces identical output from either front
 	// end. A fully-locked palette needs no collections, so we don't force
 	// the (filesystem-touching) manager into existence; if it can't load, or
-	// the named collection is absent, warn and proceed on the locked slots.
+	// the named collection is absent (the pipeline warns about that), proceed on
+	// the locked slots.
 	var mgr *collection.Manager
 	if s.InventoryCollection != "" {
 		if m, mErr := collection.NewManager(); mErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: filament collections unavailable (%v); proceeding with locked palette colors only\n", mErr)
 		} else {
 			mgr = m
-			if _, ok := m.Get(s.InventoryCollection); !ok {
-				fmt.Fprintf(os.Stderr, "warning: inventory collection %q not found; proceeding with locked palette colors only\n", s.InventoryCollection)
-			}
 		}
 	}
 	opts, err := settings.ToOptions(s, mgr)

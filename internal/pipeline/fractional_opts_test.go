@@ -9,8 +9,8 @@ import "testing"
 // through applyFractionalOptions. Both hash the RESOLVED options into the
 // stage keys, so if only one of them derives ShellThicknessMM the run writes
 // its blobs under a key the reader never computes and export dies with
-// "pipeline has not been run yet". The legacy short-circuit used to skip the
-// derivation entirely.
+// "pipeline has not been run yet". The legacy short-circuit must not skip the
+// derivation.
 func TestLegacyOptionsResolveShellThickness(t *testing.T) {
 	opts := Options{
 		Input:               "model.glb",

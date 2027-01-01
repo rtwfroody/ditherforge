@@ -235,3 +235,27 @@ func assertNoEscapedFiles(t *testing.T, dir string) {
 		}
 	}
 }
+
+// TestImportAvoidsBuiltinName: an imported file named after a built-in must
+// land under a suffixed name, since Get/List would return the built-in instead.
+func TestImportAvoidsBuiltinName(t *testing.T) {
+	m := newTestManager(t)
+	builtin := m.builtins[0].Name
+	src := filepath.Join(t.TempDir(), builtin+".txt")
+	if err := m.writeFile(src, testEntries()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{builtin + "_2", builtin + "_3"} {
+		col, err := m.Import(src)
+		if err != nil {
+			t.Fatalf("Import: %v", err)
+		}
+		if col.Name != want {
+			t.Errorf("imported as %q, want %q", col.Name, want)
+		}
+		got, ok := m.Get(col.Name)
+		if !ok || got.BuiltIn || len(got.Entries) != len(testEntries()) {
+			t.Errorf("Get(%q) = %+v, %v; want the imported colors", col.Name, got, ok)
+		}
+	}
+}

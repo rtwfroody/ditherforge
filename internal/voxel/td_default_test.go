@@ -20,8 +20,8 @@ var probeTargets = [][6]float32{
 // TestDitherModelUnspecifiedTDIsOpaque is the end-to-end guard for
 // palette.DefaultTD's contract: a filament whose TD was never specified must
 // produce β = 0, so NewDitherModel's `beta <= 0` skip fires and the dither is
-// bit-identical to the pre-TD (honorTD = false) model. Under the old default
-// of 1.0 mm every such filament leaked β ≈ 0.62 instead.
+// bit-identical to the honorTD = false model. A default of 1.0 mm would leak
+// β ≈ 0.62 instead.
 func TestDitherModelUnspecifiedTDIsOpaque(t *testing.T) {
 	pal := [][3]uint8{{0x00, 0x00, 0x00}, {0xFF, 0xFF, 0xFF}, {0xC8, 0x28, 0x28}}
 	ell, kappa := palette.NeighborModelForLayer(0.2)

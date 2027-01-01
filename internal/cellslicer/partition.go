@@ -353,61 +353,6 @@ func concentricCapSeeds(fpCur, innerCap *Footprint, cellSize float32, ringSeedPt
 	return capSeeds
 }
 
-// PartitionSlabAnalytic partitions a slab's footprint into compact
-// boundary + hex cells using exact Clipper polygon booleans, with no
-// raster round-trip. Every cell is sized so a cellSize-diameter circle
-// fits inside it (inradius ≈ cellSize/2) with minimal extra — no long-
-// skinny cells, no overlaps.
-//
-// Region algebra (all Clipper set ops on the slab footprints):
-//
-//	inner    = fpCur shrunk inward by cellSize.
-//	innerCap = inner minus the region covered by BOTH neighbours,
-//	           plus inner ∩ ownSurface (the slab's own in-band surface
-//	           projection, never considered buried — see
-//	           slabCoverRegions). That leaves only cap surface — the
-//	           model's top/bottom, an interior horizontal feature, or a
-//	           thin in-slab air slot. Pure wall slabs have empty innerCap
-//	           (the interior is hidden between neighbours), so they
-//	           produce no interior hex cells.
-//	band     = fpCur minus inner — the cellSize-wide ring along every
-//	           footprint loop (outer AND hole). This is the lateral
-//	           (wall) surface; its width is exactly one cell, so the
-//	           wall slab's deep interior is left uncovered on purpose
-//	           (surface-only — interior cells would leak error into
-//	           invisible volume). Angled/bulging walls are handled
-//	           upstream by fpCur being the in-band surface SILHOUETTE
-//	           (the XY projection of the surface clipped to the slab),
-//	           not just the two bounding-plane contours — so the band
-//	           already reaches the surface's true outermost extent.
-//
-// band and innerCap are disjoint and meet cleanly along `inner`.
-//
-// fpCur is the COVERAGE footprint (the in-band silhouette) and drives
-// inner/band/seeds — what the cells must tile. fpBelow/fpAbove are the
-// neighbours' BOUNDING-PLANE footprints (zBot/zTop contours), used only
-// for the buried-wall test: a column is buried (no cap) iff solid both
-// just below and just above, which is a question about the cross-sections
-// AT the planes. Passing the silhouette there instead would let a
-// neighbour's mid-slab wall bulge read as "buried" and suppress real
-// caps, so the caller deliberately feeds the plane footprints. (inner
-// staying silhouette-based is safe: erosion by cellSize removes any
-// sub-cellSize bulge, so innerCap is unchanged in practice.)
-//
-// Boundary cells are the clipped Voronoi diagram of cellSize-spaced
-// seeds along the footprint loops, restricted to band (voronoiBandCells)
-// — compact, non-overlapping, and contiguous, replacing the old depth-3
-// ring trapezoids that fanned out and overlapped at convex corners. The
-// interior is the raw hex lattice clipped to innerCap; a triangular
-// lattice's Voronoi is itself the hex tiling, so the two cell families
-// follow the same "cellSize circle fits inside" rule. Each Clipper
-// intersection may return several disjoint polygons (e.g. a hexagon
-// pinched by a concave footprint); each becomes its own cell. Empty
-// intersections are never emitted.
-//
-// Pass nil for either neighbour at the top/bottom of the model, and nil
-// ownSurface for the neighbour-only buried test.
-
 // slabCoverRegions computes the surface-shell region algebra shared by
 // the plain and colour-aware partitioners. Both must derive the exposed
 // cap and the cell-tiling cover target identically, or the colour path
@@ -459,6 +404,59 @@ func slabCoverRegions(fpCur, fpBelow, fpAbove, ownSurface *Footprint, cellSize f
 // buried-interior subtraction. White-holes diagnostic; no-op when unset.
 var noBuriedExclusion = os.Getenv("DITHERFORGE_NO_BURIED") != ""
 
+// PartitionSlabAnalytic partitions a slab's footprint into compact
+// boundary + hex cells using exact Clipper polygon booleans, with no
+// raster round-trip. Every cell is sized so a cellSize-diameter circle
+// fits inside it (inradius ≈ cellSize/2) with minimal extra — no long-
+// skinny cells, no overlaps.
+//
+// Region algebra (all Clipper set ops on the slab footprints):
+//
+//	inner    = fpCur shrunk inward by cellSize.
+//	innerCap = inner minus the region covered by BOTH neighbours,
+//	           plus inner ∩ ownSurface (the slab's own in-band surface
+//	           projection, never considered buried — see
+//	           slabCoverRegions). That leaves only cap surface — the
+//	           model's top/bottom, an interior horizontal feature, or a
+//	           thin in-slab air slot. Pure wall slabs have empty innerCap
+//	           (the interior is hidden between neighbours), so they
+//	           produce no interior hex cells.
+//	band     = fpCur minus inner — the cellSize-wide ring along every
+//	           footprint loop (outer AND hole). This is the lateral
+//	           (wall) surface; its width is exactly one cell, so the
+//	           wall slab's deep interior is left uncovered on purpose
+//	           (surface-only — interior cells would leak error into
+//	           invisible volume). Angled/bulging walls are handled
+//	           upstream by fpCur being the in-band surface SILHOUETTE
+//	           (the XY projection of the surface clipped to the slab),
+//	           not just the two bounding-plane contours — so the band
+//	           already reaches the surface's true outermost extent.
+//
+// band and innerCap are disjoint and meet cleanly along `inner`.
+//
+// fpCur is the COVERAGE footprint (the in-band silhouette) and drives
+// inner/band/seeds — what the cells must tile. fpBelow/fpAbove are the
+// neighbours' BOUNDING-PLANE footprints (zBot/zTop contours), used only
+// for the buried-wall test: a column is buried (no cap) iff solid both
+// just below and just above, which is a question about the cross-sections
+// AT the planes. Passing the silhouette there instead would let a
+// neighbour's mid-slab wall bulge read as "buried" and suppress real
+// caps, so the caller deliberately feeds the plane footprints. (inner
+// staying silhouette-based is safe: erosion by cellSize removes any
+// sub-cellSize bulge, so innerCap is unchanged in practice.)
+//
+// Boundary cells are the clipped Voronoi diagram of cellSize-spaced
+// seeds along the footprint loops, restricted to band (voronoiBandCells)
+// — compact, non-overlapping, and contiguous. The
+// interior is the raw hex lattice clipped to innerCap; a triangular
+// lattice's Voronoi is itself the hex tiling, so the two cell families
+// follow the same "cellSize circle fits inside" rule. Each Clipper
+// intersection may return several disjoint polygons (e.g. a hexagon
+// pinched by a concave footprint); each becomes its own cell. Empty
+// intersections are never emitted.
+//
+// Pass nil for either neighbour at the top/bottom of the model, and nil
+// ownSurface for the neighbour-only buried test.
 func PartitionSlabAnalytic(fpCur, fpBelow, fpAbove, ownSurface *Footprint, cellSize float32) ([]Cell, *Footprint, PartitionStats) {
 	var stats PartitionStats
 	if fpCur == nil || len(fpCur.Loops) == 0 {

@@ -366,14 +366,11 @@ func topSamples(samples []WeightedLabSample, maxN int) []WeightedLabSample {
 // is not specified. It is 0 — the sentinel every TD consumer reads as FULLY
 // OPAQUE. TDLeak, NeighborLeak, normSelTD and the pipeline's normInfillTD all
 // map a non-positive td to "no leak", so an untagged filament gets β = 0,
-// NewDitherModel's `beta <= 0` skip applies, and the dither is bit-identical
-// to its pre-TD behavior. Translucency has to be stated to be modeled.
+// NewDitherModel's `beta <= 0` skip applies, and the dither is identical to
+// dithering with HonorTD off. Translucency has to be stated to be modeled.
 //
-// It used to be 1.0 mm, which read as opaque only under the OLD per-cell model
-// α = 1 − 10^(−t/TD) at nominal thickness t = 1.0 (α ≈ 0.9). Under the current
-// neighbor model TD = 1.0 means β = 10^(−0.206/1.0) ≈ 0.62 — a strongly
-// leaking filament — so the old default silently washed every untagged palette
-// toward its neighbors.
+// A positive default would not be neutral: under the neighbor model TD = 1.0 mm
+// means β = 10^(−0.206/1.0) ≈ 0.62, a strongly leaking filament.
 const DefaultTD = 0.0
 
 // InventoryEntry holds a color from an inventory file with an optional label.

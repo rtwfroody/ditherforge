@@ -193,8 +193,8 @@ func Export(model *loader.LoadedModel, assignments []int32, outputPath string, p
 	}
 	zw := zip.NewWriter(f)
 	// Safety net for the error returns below only; the success path calls
-	// closeZip, which checks both Close errors and clears this flag so
-	// nothing is closed twice.
+	// closeZip, which checks both Close errors, and sets finished so nothing
+	// is closed twice.
 	finished := false
 	defer func() {
 		if !finished {

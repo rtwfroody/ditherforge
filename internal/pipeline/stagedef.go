@@ -111,9 +111,9 @@ func init() {
 			HashSettings: hashLoadSettings,
 			Run:          (*pipelineRun).runLoad,
 			// Reapply the base-color override on every resolve: the
-			// override is excluded from Load's cache key (it mutates
-			// FaceBaseColor in place), so a cached loadOutput must be
-			// re-baked whenever the active override differs. Idempotent
+			// override is excluded from Load's cache key (changing it must
+			// not redo the heavy geometry work), so a cached loadOutput
+			// must be re-baked whenever the active override differs. Idempotent
 			// and cheap when nothing changed.
 			After: afterLoad,
 		},
