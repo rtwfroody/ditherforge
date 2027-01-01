@@ -92,9 +92,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          C:/msys64/usr/bin/pacman -S --noconfirm mingw-w64-x86_64-cgal mingw-w64-x86_64-gmp mingw-w64-x86_64-mpfr
-          echo "CGO_CXXFLAGS=-O3 -DNDEBUG -std=c++17 -Wa,-mbig-obj -IC:/msys64/mingw64/include" >> "$GITHUB_ENV"
-          echo "CGO_LDFLAGS=-static C:/msys64/mingw64/lib/libmpfr.a C:/msys64/mingw64/lib/libgmp.a" >> "$GITHUB_ENV"
+          # MSYS2 ships CGAL and Boost for its ucrt64 environment but not for
+          # mingw64. Only headers and static C libraries are used from there;
+          # cgo still compiles and links with C:\mingw64.
+          C:/msys64/usr/bin/pacman -S --noconfirm mingw-w64-ucrt-x86_64-cgal mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-mpfr
+          echo "CGO_CXXFLAGS=-O3 -DNDEBUG -std=c++17 -Wa,-mbig-obj -IC:/msys64/ucrt64/include" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-static C:/msys64/ucrt64/lib/libmpfr.a C:/msys64/ucrt64/lib/libgmp.a" >> "$GITHUB_ENV"
 
       # --- Manifold (libmanifoldc) — the cellslicer clip stage links it ---
       # Not packaged by apt/brew/msys2, so build the C bindings from source
